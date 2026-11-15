@@ -31,7 +31,7 @@ fi
 target_dir=${CARGO_TARGET_DIR:-target}
 out=web/pkg
 cargo build -p beacon-web --release --target wasm32-unknown-unknown
-wasm-bindgen --target web --no-typescript --out-dir "$out" \
+wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$out" \
     "$target_dir/wasm32-unknown-unknown/release/beacon_web.wasm"
 # Optional: shrink the binary further when binaryen is around.
 if command -v wasm-opt >/dev/null 2>&1; then

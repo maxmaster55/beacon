@@ -1,0 +1,33 @@
+[package]
+name = "beacon-web"
+description = "Beacon's browser frontend: Leptos components compiled to WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+beacon-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+leptos = { version = "0.8.23", features = ["csr"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+weave-web = { git = "https://github.com/maxmaster55/weave-motion" }
+mascot-core = { git = "https://github.com/maxmaster55/material-mascot" }
+weaver-charts = { git = "https://github.com/maxmaster55/weaver-charts", features = ["motion"] }
+weaver-icons = { git = "https://github.com/maxmaster55/weaver-icons", default-features = false, features = ["lucide"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "CanvasRenderingContext2d", "CssStyleDeclaration", "Document", "DomRect", "Element",
+    "Event", "EventTarget", "HtmlCanvasElement", "HtmlDialogElement", "HtmlElement",
+    "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "ImageData",
+    "KeyboardEvent", "Location", "MediaQueryList", "MessageEvent", "Request", "RequestInit",
+    "Response", "Storage", "WebSocket", "Window",
+]

@@ -26,8 +26,8 @@ network" below.
 | `crates/proto` | The messages `beacond` and the page exchange |
 | `crates/kit` | Server parts: SQLite, login, jobs, alerts, notifications |
 | `crates/beacond` | The server |
-| `crates/web` | The frontend, compiled to WebAssembly |
-| `web/` | The page: `index.html`, styles, icon, manifest |
+| `crates/web` | The frontend: Leptos components compiled to WebAssembly (`shell/`, `pages/`, `ui/`, plus the store, springs and mascot) |
+| `web/` | The page: `index.html`, `beacon.css`, icon, manifest |
 | `scripts/` | Build and check scripts |
 
 Motion is [weave-motion](https://github.com/maxmaster55/weave-motion)

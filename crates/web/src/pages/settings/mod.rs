@@ -1,0 +1,128 @@
+//! The settings page: a list of sections, and one section at a time, each a
+//! set of panels bound to the draft.
+
+mod alerts;
+mod backup;
+mod diagnostics;
+mod dns;
+mod home;
+mod internet;
+mod name;
+mod routes;
+mod sharing;
+mod system;
+mod vpn;
+mod wifi;
+
+use beacon_proto::net::{ClientMsg, FileKind, Role};
+use leptos::prelude::*;
+
+use crate::store::store;
+use crate::ui::Icon;
+
+/// Section id, label and icon, in the order they are listed.
+pub const SECTIONS: [(&str, &str, &str); 12] = [
+    ("home", "Home network", "network"),
+    ("internet", "Internet", "globe"),
+    ("wifi", "Wi-Fi", "wifi"),
+    ("dns", "DNS and blocking", "funnel"),
+    ("vpn", "VPN", "lock"),
+    ("sharing", "Fair sharing", "gauge"),
+    ("name", "Name on the internet", "pencil"),
+    ("routes", "Routes", "cable"),
+    ("diagnostics", "Diagnostics", "activity"),
+    ("alerts", "Alerts", "triangle-alert"),
+    ("backup", "Backup and versions", "server"),
+    ("system", "Password and system", "settings"),
+];
+
+#[component]
+pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
+    let current = Memo::new(move |_| {
+        let section = section.get();
+        if SECTIONS.iter().any(|(id, ..)| *id == section) {
+            section
+        } else {
+            "home".to_owned()
+        }
+    });
+    view! {
+        <div class="page" data-page="settings">
+            <h1 class="enter">"Settings"</h1>
+            <div class="row top">
+                <nav class="subnav enter" style="--i:1" id="subnav" aria-label="Settings sections">
+                    {SECTIONS
+                        .iter()
+                        .map(|&(id, label, icon)| {
+                            view! {
+                                <a
+                                    class="sub-link"
+                                    href=format!("#settings/{id}")
+                                    aria-current=move || (current.get() == id).then_some("page")
+                                >
+                                    <Icon name=icon />
+                                    {label}
+                                </a>
+                            }
+                        })
+                        .collect_view()}
+                </nav>
+                <div class="stack" id="settings-body">
+                    {move || match current.get().as_str() {
+                        "internet" => internet::Internet().into_any(),
+                        "wifi" => wifi::Wifi().into_any(),
+                        "dns" => dns::Dns().into_any(),
+                        "vpn" => vpn::Vpn().into_any(),
+                        "sharing" => sharing::Sharing().into_any(),
+                        "name" => name::Name().into_any(),
+                        "routes" => routes::Routes().into_any(),
+                        "diagnostics" => diagnostics::Diagnostics().into_any(),
+                        "alerts" => alerts::Alerts().into_any(),
+                        "backup" => backup::Backup().into_any(),
+                        "system" => system::System().into_any(),
+                        _ => home::Home().into_any(),
+                    }}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+/// Ports that could carry the internet or the home network: (name, label).
+pub fn wired_ports() -> Vec<(String, String)> {
+    store().snap.with(|snap| {
+        snap.links
+            .iter()
+            .filter(|link| !link.wireless && !matches!(link.role, Role::Vpn | Role::Guest))
+            .filter(|link| {
+                !link.name.starts_with("br-") && !link.name.starts_with("docker") && !link.name.starts_with("veth")
+            })
+            .map(|link| {
+                let state = match (link.up, link.speed_mbit) {
+                    (true, Some(speed)) if speed >= 1000 => format!("{} Gb/s, cable in", speed / 1000),
+                    (true, Some(speed)) => format!("{speed} Mb/s, cable in"),
+                    (true, None) => "cable in".to_owned(),
+                    (false, _) => "no cable".to_owned(),
+                };
+                (link.name.clone(), format!("{} ({state})", link.name))
+            })
+            .collect()
+    })
+}
+
+/// A button that shows one of the files Beacon writes.
+#[component]
+pub fn FileButton(label: &'static str, kind: FileKind, #[prop(optional)] draft: bool) -> impl IntoView {
+    let file = crate::ui::word(&kind);
+    view! {
+        <button
+            class="more"
+            type="button"
+            data-act="show-file"
+            data-file=file
+            on:click=move |_| store().request(ClientMsg::ShowFile { kind, draft })
+        >
+            {label}
+        </button>
+    }
+}

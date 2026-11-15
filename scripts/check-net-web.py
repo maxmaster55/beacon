@@ -42,14 +42,19 @@ PROBE = r"""
   const errors = [];
   addEventListener("error", (e) => errors.push(`${e.message} @${e.lineno}`));
   addEventListener("unhandledrejection", (e) => errors.push(String(e.reason)));
+  // A panic in the app reports itself here first, with the reason.
+  const consoleError = console.error.bind(console);
+  console.error = (...args) => { errors.push(args.map(String).join(" ").split("\n").filter((l) => !/(core|std|reactive_graph|console_error_panic_hook|wasm_bindgen|js_sys)\[|__wbg|^\s*$/.test(l)).join(" | ").slice(0, 2000)); consoleError(...args); };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
   // Waits until `test()` is truthy, for at most `ms`. Returns its last value.
   const until = async (test, ms = 6000) => {
     const end = performance.now() + ms;
-    let value = test();
-    while (!value && performance.now() < end) { await wait(50); value = test(); }
+    // The app builds the page, so what is tested may not exist yet.
+    const tryTest = () => { try { return test(); } catch (e) { return undefined; } };
+    let value = tryTest();
+    while (!value && performance.now() < end) { await wait(50); value = tryTest(); }
     return value;
   };
   const sample = (ms, read) => new Promise((resolve) => {
@@ -157,7 +162,7 @@ PROBE = r"""
     await wait(2200);
     const later = parseInt(/in (\d+) s/.exec(barText())[1], 10);
     await rep("the countdown runs", later < first && later >= first - 4, `${first} -> ${later}`);
-    await rep("the story asks to keep them", /Keep the new settings/.test($("#headline").textContent) || location.hash !== "#overview");
+    await rep("the story asks to keep them", location.hash !== "#overview" || /Keep the new settings/.test($("#headline").textContent));
     $('[data-act="keep"]').click();
     await rep("keep clears the bar", await until(() => bar().hidden || barText() === "", 4000), barText());
 
@@ -269,7 +274,7 @@ PROBE = r"""
     await until(() => /Going back in/.test(barText()));
     const undone = await until(() => /1 change is not applied yet/.test(barText()), 9000);
     await rep("a change nobody keeps is undone when the time is up", undone, barText());
-    await rep("and the reason is in the activity", await until(() => /Nobody pressed Keep/.test($("#toast-text").textContent + $("#events-recent").textContent + document.body.textContent)), "");
+    await rep("and the reason is in the activity", await until(() => /Nobody pressed Keep/.test(document.body.textContent)), $("#toast-text").textContent);
     $('[data-act="discard"]').click();
     await wait(300);
 
@@ -284,7 +289,7 @@ PROBE = r"""
     await wait(500);
     await rep("and goes to it", location.hash.startsWith("#device/"));
     $('.theme[data-theme="th-night"]').click();
-    await wait(100);
+    await wait(400);
     const dark = getComputedStyle(document.body).backgroundColor;
     await rep("the night theme is dark", document.documentElement.classList.contains("th-night") && dark === "rgb(15, 20, 22)", dark);
     await rep("the choice is remembered", localStorage.getItem("beacon-theme") === "th-night");
