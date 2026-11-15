@@ -329,8 +329,14 @@ impl Real {
             .await
             .unwrap_or_default();
         let mut hosts: HashMap<String, Host> = HashMap::new();
+        // Devices on the home side: the bridges Beacon makes when it runs the
+        // network, or, when it is only watching, the configured LAN ports as
+        // they are (e.g. a raw `eno1` with no bridge yet).
+        let on_home = |dev: &str| {
+            dev == LAN_BRIDGE || dev == GUEST_BRIDGE || config.lan.ifaces.iter().any(|i| i == dev)
+        };
         for n in observe::parse_neigh(&neighbours) {
-            if n.dev != LAN_BRIDGE && n.dev != GUEST_BRIDGE {
+            if !on_home(&n.dev) {
                 continue;
             }
             let station = stations.get(&n.mac);
