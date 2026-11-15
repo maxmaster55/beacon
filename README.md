@@ -1,0 +1,157 @@
+# Beacon
+
+Beacon makes a Linux box your home router, managed from a browser: devices,
+firewall, Wi-Fi, DHCP and DNS with ad blocking, VPN, and every setting
+behind them. It is one small Rust server (`beacond`) with a Rust and
+WebAssembly frontend and a SQLite file, and it never hides what it does:
+you can read the nftables, dnsmasq, hostapd and systemd-networkd files
+your settings turn into.
+
+Beacon started inside [Hearth](https://github.com/maxmaster55/hearth), the
+home-server manager, and now lives here on its own.
+
+## Status
+
+The firewall rules and DNS settings are tested with real traffic in a real
+kernel and a real dnsmasq, inside network namespaces. Nothing here has run
+on a real router yet: the parts that drive systemd-networkd, hostapd, pppd,
+WireGuard and `tc` are written from their documentation and are untested.
+Expect problems on first contact, and read "Before Beacon touches a real
+network" below.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `crates/proto` | The messages `beacond` and the page exchange |
+| `crates/kit` | Server parts: SQLite, login, jobs, alerts, notifications |
+| `crates/beacond` | The server |
+| `crates/web` | The frontend, compiled to WebAssembly |
+| `web/` | The page: `index.html`, styles, icon, manifest |
+| `scripts/` | Build and check scripts |
+
+Motion is [weave-motion](https://github.com/maxmaster55/weave-motion)
+springs, charts are [weaver-charts](https://github.com/maxmaster55/weaver-charts),
+icons are [weaver-icons](https://github.com/maxmaster55/weaver-icons), and
+the mascot is [material-mascot](https://github.com/maxmaster55/material-mascot)'s
+`mascot-core`, painted on a canvas in the theme's colour.
+
+## Build and run
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version "$(sh scripts/build-web.sh --bindgen-version)"
+
+sh scripts/build-web.sh          # the frontend -> web/pkg
+cargo build --release -p beacond
+target/release/beacond           # http://127.0.0.1:8788
+```
+
+Run it from the project root, or pass `--web`. To try it without touching
+anything real, add `--demo`: Beacon simulates a home network of ten devices.
+
+The first visit sets a password. From another machine it also asks for the
+six-digit setup code `beacond` prints at start. There are four themes,
+Night being the dark one; until you pick, the page follows your system's
+light or dark setting.
+
+- **Overview.** Whether the internet is up, how fast it is going, latency,
+  what was used today, who is using the most right now, and each connection
+  the router has.
+- **Devices.** Everything that has joined, by name, maker and kind. Per
+  device: block it, reserve its address, give it a bedtime, limit its
+  speed, wake it. A device you have not seen before raises an alert.
+- **Firewall.** Port forwards, your own rules between zones (home,
+  internet, guest, VPN, the router), and the built-in rules in words.
+- **Settings.** Internet (automatic, fixed address or PPPoE; MTU, IPv6),
+  the home network and the addresses it hands out, DNS with blocklists and
+  local names, Wi-Fi with a guest network, WireGuard VPN with QR codes,
+  fair sharing (SQM), a dynamic name, static routes, diagnostics, alerts,
+  backup and earlier versions.
+- **Go anywhere.** Ctrl+K (Cmd+K) jumps to any device, page or section.
+
+## Changes cannot lock you out
+
+Nothing you change touches the system until you press **Apply**. Beacon
+then loads the new settings and gives you a minute to press **Keep**. If
+the change cut you off from the router, nobody presses Keep, and the
+earlier settings come back by themselves. Every kept change is saved as a
+version you can load again.
+
+## How it changes the machine
+
+| What | How |
+| --- | --- |
+| Ports, bridges, addresses, WireGuard | Units in `/run/systemd/network`, then `networkctl reload` |
+| Firewall, NAT, forwards, per-device rules | One nftables table, `inet beacon`, replaced as a whole |
+| DHCP, DNS, blocking | A `dnsmasq` that `beacond` runs and restarts if it dies |
+| Wi-Fi | A `hostapd` that `beacond` runs |
+| PPPoE | A `pppd` that `beacond` runs |
+| Fair sharing | `tc` with CAKE on the internet port and the home bridge |
+
+Beacon only ever touches its own table and its own units, so other rules on
+the machine (Docker's, for one) stay as they are. The units live in `/run`,
+which is cleared at boot: remove Beacon and restart, and the machine is as
+it was. `beacond` puts the kept settings back each time it starts, so run
+it as a system service.
+
+On a machine with Docker, Docker sets the kernel's forwarding policy to
+drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
+passes; its own table still decides what is allowed. Ports that Docker
+publishes stay reachable from the internet, as on any Docker host.
+
+`beacond --render DIR` writes the files your settings turn into without
+applying anything; add `--config FILE` to render a settings export.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--bind ADDR` | `127.0.0.1:8788` | Address to listen on |
+| `--web DIR` | `./web` | Folder with `index.html` and `pkg/` |
+| `--data DIR` | `/var/lib/beacon` as root, else `~/.local/share/beacon` | Database and generated files |
+| `--demo` | off | Simulate a home network; nothing real is touched |
+| `--render DIR` | | Write the generated files to `DIR` and exit |
+| `--config FILE` | | With `--render`: use this settings export |
+
+It needs `systemd-networkd`, `nft` and `dnsmasq`; `hostapd` and `iw` for
+Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
+`pppd` for PPPoE. Settings, Diagnostics lists which are missing.
+
+## Before Beacon touches a real network
+
+- Run `beacond` as root. Without root it shows the network and applies nothing.
+- Make sure nothing else manages the ports you give it. On a machine with
+  NetworkManager, mark them unmanaged first.
+- Do the first apply with a screen and keyboard on the machine, or over a
+  port you are not handing to Beacon. The undo depends on systemd-networkd
+  taking the earlier settings back, and that is untested.
+- If you reach the machine from the internet side (SSH, or this page), add
+  a firewall rule that allows it before you apply: the internet side is
+  closed by default.
+- Look at the files first: Settings, Backup and versions, "What Beacon writes".
+
+## Security
+
+- **Login.** One admin password each, stored as an Argon2 hash. Sessions
+  last 30 days, survive restarts, and are stored hashed. Five wrong
+  passwords lock logins for a minute.
+- **No HTTPS built in.** On a network you do not fully trust, put a reverse
+  proxy with TLS in front, or the password crosses the network in the clear.
+- **Beacon runs as root**, and so do the dnsmasq and hostapd it starts.
+  Its page is reachable from the home network and the VPN, never from the
+  internet side.
+- **Keys.** The router's WireGuard key never leaves the server except in a
+  settings export. A VPN device's key is shown once, when you add it, and
+  is not stored.
+
+To reset a password, stop the server, run
+`sqlite3 <data>/beacon.db "DELETE FROM meta WHERE key = 'password_hash'"`
+, and start it again.
+
+## Check it
+
+```sh
+cargo test
+python3 scripts/check-net-rules.py    # firewall and DNS, with real traffic in namespaces
+python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
+python3 scripts/check-net-web.py      # the page in a headless browser
+```

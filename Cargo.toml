@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/kit",
+    "crates/ui",
+    "crates/beacond",
+    "crates/web-old",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+beacon-proto = { path = "crates/proto" }
+beacon-kit = { path = "crates/kit" }
+beacon-ui = { path = "crates/ui" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# The frontend ships over the network: optimise it for size.
+[profile.release.package.beacon-web]
+opt-level = "s"
