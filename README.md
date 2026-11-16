@@ -154,4 +154,5 @@ cargo test
 python3 scripts/check-net-rules.py    # firewall and DNS, with real traffic in namespaces
 python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser
+python3 scripts/check-net-web.py --only motion   # just how lists and widgets move
 ```
