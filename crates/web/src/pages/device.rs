@@ -238,18 +238,28 @@ fn Rules(
                 title="Device type"
                 about="How it connects or what it is (used when Wi-Fi runs on an external AP or modem)."
             >
-                <select
-                    class="select"
-                    aria-label="Device type"
-                    prop:value=move || match rule.with(|r| r.role) {
-                        beacon_proto::net::DeviceRole::Auto => "auto",
-                        beacon_proto::net::DeviceRole::Wired => "wired",
-                        beacon_proto::net::DeviceRole::Wireless => "wireless",
-                        beacon_proto::net::DeviceRole::Ap => "ap",
-                        beacon_proto::net::DeviceRole::Modem => "modem",
-                    }
-                    on:change=move |ev| {
-                        let val = event_target_value(&ev);
+                <crate::ui::controls::Filters
+                    label="Device type"
+                    options=Signal::derive(|| {
+                        crate::ui::controls::pairs(&[
+                            ("auto", "Auto"),
+                            ("wireless", "Wi-Fi"),
+                            ("wired", "Cable"),
+                            ("ap", "AP"),
+                            ("modem", "Modem"),
+                        ])
+                    })
+                    current=Signal::derive(move || {
+                        match rule.with(|r| r.role) {
+                            beacon_proto::net::DeviceRole::Auto => "auto",
+                            beacon_proto::net::DeviceRole::Wired => "wired",
+                            beacon_proto::net::DeviceRole::Wireless => "wireless",
+                            beacon_proto::net::DeviceRole::Ap => "ap",
+                            beacon_proto::net::DeviceRole::Modem => "modem",
+                        }
+                        .to_owned()
+                    })
+                    pick=Callback::new(move |val: String| {
                         let mac = mac.get_untracked();
                         let role = match val.as_str() {
                             "wired" => beacon_proto::net::DeviceRole::Wired,
@@ -259,14 +269,8 @@ fn Rules(
                             _ => beacon_proto::net::DeviceRole::Auto,
                         };
                         store.edit(|draft| draft.rule_mut(&mac).role = role);
-                    }
-                >
-                    <option value="auto">"Auto"</option>
-                    <option value="wireless">"Wi-Fi"</option>
-                    <option value="wired">"Wired (Cable)"</option>
-                    <option value="ap">"Access Point (AP)"</option>
-                    <option value="modem">"Modem / Router"</option>
-                </select>
+                    })
+                />
             </SetRow>
         </div>
     }

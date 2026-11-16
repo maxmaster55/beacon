@@ -42,19 +42,12 @@ code,.mono{font-family:var(--mono);font-size:13px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 
 /* The page's own "loading", until the app takes over. */
-.boot{min-height:100vh;display:flex;flex-direction:column;gap:22px;align-items:center;justify-content:center;padding:24px;text-align:center}
-.boot-mark{position:relative;width:112px;height:112px;display:grid;place-items:center}
-.boot-ring{position:absolute;inset:8px;border-radius:50%;border:2px solid var(--p, #006879);opacity:0;animation:boot-ring 2.2s cubic-bezier(.16,1,.3,1) infinite}
-.boot-ring.r2{animation-delay:1.1s}
-.boot-svg{position:relative;display:block;filter:drop-shadow(0 8px 18px color-mix(in srgb,var(--p, #006879) 22%,transparent));animation:boot-float 2.4s ease-in-out infinite}
-.boot-eye{transform-origin:50px 50px;animation:boot-eye 3.2s ease-in-out infinite}
-.boot-meta{display:flex;flex-direction:column;align-items:center;gap:10px}
-.boot-title{font-weight:700;font-size:15px;letter-spacing:-.01em;color:var(--ink)}
-.boot-bar{position:relative;width:144px;height:5px;border-radius:999px;background:var(--s2, #d5e4e8);overflow:hidden}
-.boot-bar span{position:absolute;inset:0 auto 0 0;width:45%;border-radius:999px;background:var(--p, #006879);animation:boot-bar 1.35s cubic-bezier(.4,0,.2,1) infinite}
-.boot.failed .boot-ring,.boot.failed .boot-bar,.boot.failed .boot-title{display:none}
-.boot.failed .boot-svg{animation:none;opacity:.45;filter:none}
-.boot.failed .boot-eye{animation:none}
+.boot{min-height:100vh;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;padding:24px;text-align:center}
+.boot .logo{width:76px;height:76px}
+.boot .logo span{inset:6px;animation:shapes 3.2s var(--bouncy) infinite}
+.boot .logo span+span{inset:24px;animation:breathe 1.6s ease-in-out infinite}
+.boot .ground{width:56px}
+.boot.failed .logo span,.boot.failed .ground{animation:none;opacity:.4}
 .boot p{max-width:32em;color:var(--mut);font-weight:500}
 
 /* Entrances: springing up out of a slight blur, one after another. They
@@ -224,19 +217,17 @@ a.stat:active{transform:scale(.98)}
 .tag.verdict{min-width:62px;justify-content:center}
 
 /* What needs the person. */
-.alerts{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:40;width:min(540px,calc(100vw - 32px));display:flex;flex-direction:column;gap:8px;pointer-events:none}
+.alerts{position:fixed;left:var(--rail);right:0;top:16px;z-index:6;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;padding:0 16px}
 .alerts[hidden]{display:none}
-@keyframes alert-drop{from{opacity:0;transform:translateY(-14px) scale(.97)}to{opacity:1;transform:none}}
-.alert-pill,.alert{pointer-events:auto;flex-shrink:0;border-radius:999px;padding:8px 12px 8px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:13.5px;font-weight:600;background:color-mix(in srgb,var(--s1) 92%,var(--a3) 8%);color:var(--ink);border:1px solid color-mix(in srgb,var(--a3) 45%,transparent);box-shadow:0 10px 28px rgba(0,0,0,.32);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);animation:alert-drop .38s var(--bouncy) both}
-.alert-pill.critical,.alert.critical{background:color-mix(in srgb,var(--s1) 88%,var(--badc) 12%);border-color:color-mix(in srgb,var(--bad) 55%,transparent)}
-.alert{border-radius:16px;padding:10px 14px;border-left:4px solid var(--a3)}
-.alert.critical{border-left-color:var(--bad)}
-.alert.info{background:color-mix(in srgb,var(--s1) 94%,var(--p) 6%);border-color:color-mix(in srgb,var(--p) 40%,transparent);border-left-color:var(--p)}
-.alert-list{pointer-events:auto;display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow-y:auto;padding:2px}
-.alert-pill .grow,.alert .grow{flex:1 1 180px;min-width:0;line-height:1.35}
-.alert-pill .actions,.alert .actions{display:flex;flex-wrap:wrap;gap:6px}
-.alert-pill .more,.alert .more{padding:5px 11px;min-height:0;font-size:12px;border-radius:999px;background:color-mix(in srgb,currentColor 13%,transparent)}
-@media (max-width:720px){.alerts{top:10px;width:calc(100vw - 24px)}}
+.alert-pill,.alert{pointer-events:auto;flex-shrink:0;width:min(680px,100%);border-radius:28px;padding:10px 12px 10px 22px;min-height:64px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-weight:600;background:var(--a3);color:var(--ona3);box-shadow:var(--shadow);animation:rise .5s var(--spring) both}
+.alert-pill.critical,.alert.critical{background:var(--badc);color:var(--onbadc)}
+.alert.info{background:var(--s1);color:var(--ink)}
+.alert-list{pointer-events:auto;width:min(680px,100%);display:flex;flex-direction:column;gap:6px;max-height:55vh;overflow-y:auto;overscroll-behavior:contain;border-radius:28px;box-shadow:var(--shadow)}
+.alert-list .alert{width:100%;border-radius:12px;box-shadow:none}
+.alert-list .alert:first-child{border-top-left-radius:28px;border-top-right-radius:28px}
+.alert-list .alert:last-child{border-bottom-left-radius:28px;border-bottom-right-radius:28px}
+.alert-pill .grow,.alert .grow{flex:1 1 220px;min-width:0}
+.alert-pill .more,.alert .more{background:color-mix(in srgb,currentColor 14%,transparent)}
 
 /* Activity. */
 .events{display:flex;flex-direction:column;gap:14px}
