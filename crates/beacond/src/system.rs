@@ -423,6 +423,30 @@ impl Real {
             for knob in ["net/ipv4/ip_forward", "net/ipv6/conf/all/forwarding"] {
                 let _ = std::fs::write(Path::new("/proc/sys").join(knob), "1");
             }
+            if config.wan.mode == beacon_proto::net::WanMode::Shared {
+                for knob in [
+                    "net/ipv4/conf/all/send_redirects",
+                    "net/ipv4/conf/default/send_redirects",
+                    "net/ipv4/conf/br-lan/send_redirects",
+                ] {
+                    let _ = std::fs::write(Path::new("/proc/sys").join(knob), "0");
+                }
+            }
+            if self.run == Path::new("/var/lib/beacon/run") && Path::new("/etc/NetworkManager/conf.d").is_dir() {
+                let mut ports = vec![config.wan.iface.clone()];
+                ports.extend(config.lan.ifaces.iter().cloned());
+                ports.retain(|p| !p.is_empty());
+                let spec: Vec<String> = ports.iter().map(|p| format!("interface-name:{p}")).collect();
+                let nm_conf = format!("[keyfile]\nunmanaged-devices={}\n", spec.join(";"));
+                let _ = std::fs::write("/etc/NetworkManager/conf.d/90-beacon-router.conf", nm_conf);
+                let _ = output("nmcli", &["general", "reload", "conf"]).await;
+                for p in &ports {
+                    let _ = output("nmcli", &["device", "set", p, "managed", "no"]).await;
+                }
+            }
+        } else if self.run == Path::new("/var/lib/beacon/run") {
+            let _ = std::fs::remove_file("/etc/NetworkManager/conf.d/90-beacon-router.conf");
+            let _ = output("nmcli", &["general", "reload", "conf"]).await;
         }
         output("networkctl", &["reload"]).await?;
         log.push("networkctl reload".into());

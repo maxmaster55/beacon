@@ -41,12 +41,43 @@ pub fn Backup() -> impl IntoView {
             },
         );
     };
+    let editor_ref = NodeRef::<html::Textarea>::new();
+    let draft_json = move || {
+        store.draft.with(|c| serde_json::to_string_pretty(c).unwrap_or_default())
+    };
+    let apply_editor = move |_| {
+        let json = editor_ref
+            .get_untracked()
+            .map(|t| t.value())
+            .unwrap_or_else(draft_json);
+        store.request(ClientMsg::Import { json: json.trim().to_owned() });
+    };
+    let reset_editor = move |_| {
+        if let Some(el) = editor_ref.get_untracked() {
+            el.set_value(&draft_json());
+        }
+    };
     view! {
-        <Panel title="Backup">
-            <p>"A copy holds every setting, including the VPN's key and your passwords. Keep it somewhere safe."</p>
+        <Panel title="Config file (config.json)">
+            <p>"Edit the entire router configuration as JSON right here, or edit /etc/beacon/config.json on the server and run systemctl reload beacon."</p>
+            <label class="field">
+                <span class="field-label">"Live draft JSON"</span>
+                <textarea
+                    node_ref=editor_ref
+                    id="live-config-json"
+                    spellcheck="false"
+                    prop:value=draft_json
+                ></textarea>
+            </label>
             <div class="actions">
-                <FileButton label="Show a copy of the settings" kind=FileKind::Export draft=true />
-                <button class="more" type="button" data-act="import" on:click=import>"Load a copy"</button>
+                <button class="primary small" type="button" on:click=apply_editor>
+                    "Load edited JSON into draft"
+                </button>
+                <button class="more" type="button" on:click=reset_editor>
+                    "Reset to current draft"
+                </button>
+                <FileButton label="Show full export (with keys)" kind=FileKind::Export draft=true />
+                <button class="more" type="button" data-act="import" on:click=import>"Import from clipboard"</button>
             </div>
         </Panel>
         <Panel title="What Beacon writes">

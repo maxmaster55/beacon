@@ -189,8 +189,14 @@ fn render_to(
 async fn main() {
     beacon_kit::init("beacond");
     let args = parse_args().unwrap_or_else(|message| die(message));
-    let file_config = args
-        .config
+    let mut config_path = args.config.clone();
+    if config_path.is_none() && args.data.is_none() && !args.demo && !args.check && args.render.is_none() && args.export.is_none() && system::is_root() {
+        let default_cfg = PathBuf::from("/etc/beacon/config.json");
+        if default_cfg.exists() {
+            config_path = Some(default_cfg);
+        }
+    }
+    let file_config = config_path
         .as_ref()
         .map(|path| config_file::read(path).unwrap_or_else(|message| die(message)));
     if args.check {
@@ -218,6 +224,15 @@ async fn main() {
         config_file::write(path, stage.kept()).unwrap_or_else(|message| die(message));
         println!("Exported kept settings to {}.", path.display());
         return;
+    }
+    if config_path.is_none() && args.data.is_none() && !args.demo && args.render.is_none() && system::is_root() {
+        let default_cfg = PathBuf::from("/etc/beacon/config.json");
+        if let Some(parent) = default_cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if config_file::write(&default_cfg, stage.kept()).is_ok() {
+            config_path = Some(default_cfg);
+        }
     }
 
     if let Some(dir) = &args.render {
@@ -293,7 +308,7 @@ async fn main() {
         asleep_sent: Mutex::new(None),
         lists_changed: tokio::sync::Notify::new(),
         run,
-        config_file: args.config.clone(),
+        config_file: config_path,
     });
 
     // Register before announcing an apply, so a fast headless confirmation
@@ -324,8 +339,30 @@ async fn main() {
                 return;
             };
             while signal.recv().await.is_some() {
-                if let Err(message) = stage::keep(&shared).await {
-                    beacon_kit::log!("Headless confirmation: {message}");
+                let has_pending = shared.stage.lock().unwrap().kept() != &shared.stage.lock().unwrap().applied;
+                if has_pending {
+                    if let Err(message) = stage::keep(&shared).await {
+                        beacon_kit::log!("Headless confirmation: {message}");
+                    }
+                } else if let Some(path) = &shared.config_file {
+                    match config_file::read(path) {
+                        Ok(config) => {
+                            let changed = shared.stage.lock().unwrap().applied != config;
+                            if changed {
+                                if let Err(e) = stage::set_draft(&shared, config) {
+                                    beacon_kit::log!("Reload rejected: {e}");
+                                    continue;
+                                }
+                                match stage::apply(&shared).await {
+                                    Ok(()) => beacon_kit::log!("Reloaded {} temporarily. Send SIGUSR1 again within 60s or press Keep to confirm.", path.display()),
+                                    Err(e) => beacon_kit::log!("Reload failed: {e}"),
+                                }
+                            } else if let Err(message) = stage::keep(&shared).await {
+                                beacon_kit::log!("Headless confirmation: {message}");
+                            }
+                        }
+                        Err(e) => beacon_kit::log!("Reload error: {e}"),
+                    }
                 }
             }
         });

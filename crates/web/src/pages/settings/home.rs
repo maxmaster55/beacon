@@ -32,7 +32,52 @@ pub fn Home() -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     };
+    let toggle_port = move |port: String| {
+        store.edit(|draft| {
+            if let Some(pos) = draft.lan.ifaces.iter().position(|p| *p == port) {
+                draft.lan.ifaces.remove(pos);
+            } else {
+                draft.lan.ifaces.push(port);
+            }
+        });
+    };
+    let preset_shared = move |_| {
+        store.edit(|draft| {
+            draft.wan.mode = beacon_proto::net::WanMode::Shared;
+            if draft.wan.gateway.is_empty() {
+                draft.wan.gateway = "10.10.10.1".into();
+            }
+            draft.lan.address = "10.10.10.254".into();
+            draft.lan.prefix = 24;
+            draft.dhcp.enabled = true;
+            draft.dhcp.start = "10.10.10.50".into();
+            draft.dhcp.end = "10.10.10.240".into();
+        });
+    };
+    let preset_standard = move |_| {
+        store.edit(|draft| {
+            if draft.wan.mode == beacon_proto::net::WanMode::Shared {
+                draft.wan.mode = beacon_proto::net::WanMode::Dhcp;
+            }
+            draft.lan.address = "192.168.1.1".into();
+            draft.lan.prefix = 24;
+            draft.dhcp.enabled = true;
+            draft.dhcp.start = "192.168.1.50".into();
+            draft.dhcp.end = "192.168.1.250".into();
+        });
+    };
     view! {
+        <Panel title="Quick setup presets">
+            <p>"Apply a ready-made subnet layout to the draft with one click, then pick your ports below."</p>
+            <div class="actions">
+                <button class="more" type="button" on:click=preset_shared>
+                    "Shared 10.10.10.0/24 (Modem + APs)"
+                </button>
+                <button class="more" type="button" on:click=preset_standard>
+                    "Standard 192.168.1.0/24 router"
+                </button>
+            </div>
+        </Panel>
         <Panel title="Home network">
             <div class="form wide">
                 <TextField label="Router address" bind=bind!(lan.address) />
@@ -48,6 +93,32 @@ pub fn Home() -> impl IntoView {
                 />
                 <TextField label="Local name ending" bind=bind!(lan.domain) />
             </div>
+            <Show when=move || !wired_ports().is_empty()>
+                <div class="field">
+                    <span class="field-label">"Click ports to bridge into the home network"</span>
+                    <div class="filters" role="group" aria-label="Home ports">
+                        {move || {
+                            wired_ports()
+                                .into_iter()
+                                .map(|(name, label)| {
+                                    let name_check = name.clone();
+                                    let name_click = name.clone();
+                                    view! {
+                                        <button
+                                            class="filter"
+                                            type="button"
+                                            aria-pressed=move || store.draft.with(|d| d.lan.ifaces.contains(&name_check)).to_string()
+                                            on:click=move |_| toggle_port(name_click.clone())
+                                        >
+                                            {label}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </div>
+            </Show>
             <ListField label="Wired ports for the house" hint=hint bind=bind!(lan.ifaces) />
         </Panel>
         <Panel title="Addresses" tag=move || format!("{} in use", handed())>
