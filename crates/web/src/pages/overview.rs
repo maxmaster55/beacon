@@ -1,7 +1,7 @@
 //! The overview: the story, the mascot's card, live figures, who is using
 //! the most, the connections and the history chart.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LAN_BRIDGE};
 use beacon_proto::{Level, Range};
@@ -791,15 +791,23 @@ fn Alert(key: String) -> impl IntoView {
 fn Talkers() -> impl IntoView {
     let store = store();
     let seen_at = StoredValue::new(HashMap::<String, f64>::new());
+    let appeared = StoredValue::new(HashSet::<String>::new());
+    let last_next = StoredValue::new(Vec::<String>::new());
     let leaving = RwSignal::new(HashMap::<String, f64>::new());
     let busiest = RwSignal::new(Vec::<String>::new());
 
     Effect::new(move |_| {
         let now = js_sys::Date::now();
-        let next = store.snap.with(|s| {
+        let (next, online_set) = store.snap.with(|s| {
+            let online_set: HashSet<String> = s
+                .devices
+                .iter()
+                .filter(|d| d.online)
+                .map(|d| d.mac.clone())
+                .collect();
             let mut active_candidates: Vec<(String, f64, f64)> = Vec::new();
             seen_at.update_value(|map| {
-                map.retain(|_, ts| now - *ts < TALKER_LINGER_MS);
+                map.retain(|mac, ts| online_set.contains(mac) && now - *ts < TALKER_LINGER_MS);
                 for d in &s.devices {
                     let rate = d.down + d.up;
                     if d.online && rate > 1000.0 {
@@ -819,19 +827,23 @@ fn Talkers() -> impl IntoView {
                     .then_with(|| b.2.total_cmp(&a.2))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            active_candidates
+            let next = active_candidates
                 .into_iter()
                 .take(TALKERS)
                 .map(|(mac, ..)| mac)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (next, online_set)
         });
+
+        appeared.update_value(|a| a.retain(|mac| online_set.contains(mac)));
+        last_next.set_value(next.clone());
 
         let prev = busiest.get_untracked();
         let mut combined = next.clone();
         let mut newly_leaving = Vec::new();
         leaving.update(|l| {
             l.retain(|mac, ts| {
-                if next.contains(mac) {
+                if next.contains(mac) || online_set.contains(mac) {
                     false
                 } else if now - *ts < 240.0 {
                     combined.push(mac.clone());
@@ -841,7 +853,9 @@ fn Talkers() -> impl IntoView {
                 }
             });
             for mac in &prev {
-                if !next.contains(mac) && !l.contains_key(mac) {
+                // Only animate hiding when the device disappears for good (goes offline),
+                // not when it is merely idle or bumped out of the top list while still online.
+                if !next.contains(mac) && !online_set.contains(mac) && !l.contains_key(mac) {
                     l.insert(mac.clone(), now);
                     combined.push(mac.clone());
                     newly_leaving.push(mac.clone());
@@ -861,7 +875,7 @@ fn Talkers() -> impl IntoView {
                     if remove {
                         busiest.update(|b| {
                             let l = leaving.get_untracked();
-                            b.retain(|mac| seen_at.with_value(|m| m.contains_key(mac)) || l.contains_key(mac));
+                            last_next.with_value(|n| b.retain(|mac| n.contains(mac) || l.contains_key(mac)));
                         });
                     }
                 },
@@ -911,8 +925,14 @@ fn Talkers() -> impl IntoView {
                         let icon = Signal::derive(move || device.with(|d| icon_for(d.as_ref().map_or("", |d| &d.kind))));
                         let mac_leave = mac.clone();
                         let is_leaving = move || leaving.with(|l| l.contains_key(&mac_leave));
+                        let first_appear = appeared.with_value(|a| !a.contains(&mac));
+                        if first_appear {
+                            appeared.update_value(|a| {
+                                a.insert(mac.clone());
+                            });
+                        }
                         view! {
-                            <a class="item" class:leaving=is_leaving href=format!("#device/{mac}")>
+                            <a class="item" class:no-enter=move || !first_appear class:leaving=is_leaving href=format!("#device/{mac}")>
                                 <Blob index=index lively=true icon=icon />
                                 <span class="grow">
                                     <b>{read(|d| d.name.clone())}</b>
