@@ -302,12 +302,82 @@ fn Figures() -> impl IntoView {
 #[component]
 fn Alerts() -> impl IntoView {
     let store = store();
+    let expanded = RwSignal::new(false);
     let keys = move || store.snap.with(|s| s.alerts.iter().map(|a| a.key.clone()).collect::<Vec<_>>());
+    let summary = move || {
+        store.snap.with(|s| {
+            let total = s.alerts.len();
+            let new_count = s.alerts.iter().filter(|a| a.key.starts_with("new:")).count();
+            let has_critical = s.alerts.iter().any(|a| a.level == Level::Critical);
+            let worst = s.alerts.first().map(|a| a.text.clone()).unwrap_or_default();
+            (total, new_count, has_critical, worst)
+        })
+    };
+    let mark_all_fine = move |_| {
+        let macs: Vec<String> = store.snap.with(|s| {
+            s.alerts
+                .iter()
+                .filter_map(|a| a.key.strip_prefix("new:").map(str::to_owned))
+                .collect()
+        });
+        for mac in macs {
+            store.request(ClientMsg::SeenDevice { mac });
+        }
+        expanded.set(false);
+    };
     view! {
         <section class="alerts" id="alerts" aria-label="Needs you" hidden=move || keys().is_empty()>
-            <For each=keys key=|key| key.clone() let:key>
-                <Alert key=key />
-            </For>
+            <Show
+                when=move || { keys().len() > 1 }
+                fallback=move || {
+                    view! {
+                        <div class="alert-list">
+                            <For each=keys key=|key| key.clone() let:key>
+                                <Alert key=key />
+                            </For>
+                        </div>
+                    }
+                }
+            >
+                {move || {
+                    let (total, new_count, has_critical, _) = summary();
+                    let pill_class = if has_critical { "alert-pill critical" } else { "alert-pill" };
+                    let label = if new_count == total {
+                        format!("{total} new devices joined")
+                    } else if new_count > 0 {
+                        format!("{total} alerts · {new_count} new devices")
+                    } else {
+                        format!("{total} alerts need attention")
+                    };
+                    view! {
+                        <div class=pill_class>
+                            <Icon name=Signal::derive(|| "bell") />
+                            <span class="grow">{label}</span>
+                            <span class="actions">
+                                <button
+                                    class="more"
+                                    type="button"
+                                    on:click=move |_| expanded.update(|v| *v = !*v)
+                                >
+                                    {move || if expanded.get() { "Hide" } else { "Show all" }}
+                                </button>
+                                <Show when=move || { summary().1 > 0 }>
+                                    <button class="more" type="button" on:click=mark_all_fine>
+                                        "Mark all fine"
+                                    </button>
+                                </Show>
+                            </span>
+                        </div>
+                        <Show when=move || expanded.get()>
+                            <div class="alert-list">
+                                <For each=keys key=|key| key.clone() let:key>
+                                    <Alert key=key />
+                                </For>
+                            </div>
+                        </Show>
+                    }
+                }}
+            </Show>
         </section>
     }
 }

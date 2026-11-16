@@ -16,8 +16,8 @@
   /* Springs as easing curves: a quick settle with a touch of overshoot,
      and a livelier one for shapes. */
   --spring:linear(0,.006,.025 2.8%,.101 6.1%,.539 18.9%,.721 25.3%,.849 31.5%,.937 38.1%,.968 41.8%,.991 45.7%,1.006 50.1%,1.015 55%,1.017 63.9%,1.001);
-  --bouncy:cubic-bezier(.3,1.4,.4,1);
-  --out:cubic-bezier(.23,1,.32,1);
+  --bouncy:cubic-bezier(.38,1.21,.22,1);
+  --out:cubic-bezier(.05,.7,.1,1);
   --mono:ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;
   --rail:96px;
 }
@@ -224,16 +224,19 @@ a.stat:active{transform:scale(.98)}
 .tag.verdict{min-width:62px;justify-content:center}
 
 /* What needs the person. */
-.alerts{position:fixed;top:14px;right:16px;z-index:40;width:min(440px,calc(100vw - 32px));max-height:48vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;pointer-events:none;padding:2px}
+.alerts{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:40;width:min(540px,calc(100vw - 32px));display:flex;flex-direction:column;gap:8px;pointer-events:none}
 .alerts[hidden]{display:none}
 @keyframes alert-drop{from{opacity:0;transform:translateY(-14px) scale(.97)}to{opacity:1;transform:none}}
-.alert{pointer-events:auto;border-radius:16px;padding:10px 14px;min-height:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:13.5px;font-weight:600;background:color-mix(in srgb,var(--s1) 92%,var(--a3) 8%);color:var(--ink);border:1px solid color-mix(in srgb,var(--a3) 45%,transparent);border-left:4px solid var(--a3);box-shadow:0 10px 28px rgba(0,0,0,.28);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);animation:alert-drop .35s var(--spring) both}
-.alert.critical{background:color-mix(in srgb,var(--s1) 88%,var(--badc) 12%);color:var(--ink);border-color:color-mix(in srgb,var(--bad) 55%,transparent);border-left-color:var(--bad)}
-.alert.info{background:color-mix(in srgb,var(--s1) 94%,var(--p) 6%);color:var(--ink);border-color:color-mix(in srgb,var(--p) 40%,transparent);border-left-color:var(--p)}
-.alert .grow{flex:1 1 200px;min-width:0;line-height:1.35}
-.alert .actions{display:flex;flex-wrap:wrap;gap:6px}
-.alert .more{padding:5px 10px;min-height:0;font-size:12px;border-radius:999px;background:color-mix(in srgb,currentColor 12%,transparent)}
-@media (max-width:720px){.alerts{top:10px;left:12px;right:12px;width:auto}}
+.alert-pill,.alert{pointer-events:auto;flex-shrink:0;border-radius:999px;padding:8px 12px 8px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:13.5px;font-weight:600;background:color-mix(in srgb,var(--s1) 92%,var(--a3) 8%);color:var(--ink);border:1px solid color-mix(in srgb,var(--a3) 45%,transparent);box-shadow:0 10px 28px rgba(0,0,0,.32);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);animation:alert-drop .38s var(--bouncy) both}
+.alert-pill.critical,.alert.critical{background:color-mix(in srgb,var(--s1) 88%,var(--badc) 12%);border-color:color-mix(in srgb,var(--bad) 55%,transparent)}
+.alert{border-radius:16px;padding:10px 14px;border-left:4px solid var(--a3)}
+.alert.critical{border-left-color:var(--bad)}
+.alert.info{background:color-mix(in srgb,var(--s1) 94%,var(--p) 6%);border-color:color-mix(in srgb,var(--p) 40%,transparent);border-left-color:var(--p)}
+.alert-list{pointer-events:auto;display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow-y:auto;padding:2px}
+.alert-pill .grow,.alert .grow{flex:1 1 180px;min-width:0;line-height:1.35}
+.alert-pill .actions,.alert .actions{display:flex;flex-wrap:wrap;gap:6px}
+.alert-pill .more,.alert .more{padding:5px 11px;min-height:0;font-size:12px;border-radius:999px;background:color-mix(in srgb,currentColor 13%,transparent)}
+@media (max-width:720px){.alerts{top:10px;width:calc(100vw - 24px)}}
 
 /* Activity. */
 .events{display:flex;flex-direction:column;gap:14px}

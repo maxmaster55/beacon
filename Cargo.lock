@@ -2644,7 +2644,7 @@ dependencies = [
 [[package]]
 name = "weave-geometry"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#7c2bdf256fdd50215c74625e4e36cb95482b7ead"
+source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
 dependencies = [
  "weaver-motion",
 ]
@@ -2652,7 +2652,7 @@ dependencies = [
 [[package]]
 name = "weave-scene"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#7c2bdf256fdd50215c74625e4e36cb95482b7ead"
+source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
 dependencies = [
  "weave-geometry",
  "weaver-motion",
@@ -2661,7 +2661,7 @@ dependencies = [
 [[package]]
 name = "weave-web"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#7c2bdf256fdd50215c74625e4e36cb95482b7ead"
+source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
 dependencies = [
  "weave-geometry",
  "weave-scene",
@@ -2684,7 +2684,7 @@ source = "git+https://github.com/maxmaster55/weaver-icons#841ef1aefe275b92144481
 [[package]]
 name = "weaver-motion"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weave-motion#7c2bdf256fdd50215c74625e4e36cb95482b7ead"
+source = "git+https://github.com/maxmaster55/weave-motion#8e54b4261915701fef4dbcd04cfafb8dc89b5a29"
 
 [[package]]
 name = "web-sys"

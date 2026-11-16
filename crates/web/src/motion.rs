@@ -42,7 +42,7 @@ struct Animator {
 
 thread_local! {
     static ANIM: RefCell<Animator> = RefCell::new(Animator {
-        motion: Motion::new(reduced_motion()),
+        motion: Motion::new_expressive(reduced_motion()),
         tracks: Vec::new(),
         delayed: Vec::new(),
         clock: 0.0,
