@@ -224,14 +224,16 @@ a.stat:active{transform:scale(.98)}
 .tag.verdict{min-width:62px;justify-content:center}
 
 /* What needs the person. */
-.alerts{display:flex;flex-direction:column;gap:6px}
-.alert{border-radius:12px;padding:10px 12px 10px 20px;min-height:64px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-weight:600;background:var(--a3);color:var(--ona3);animation:rise .6s var(--spring) both}
-.alert:first-child{border-top-left-radius:28px;border-top-right-radius:28px}
-.alert:last-child{border-bottom-left-radius:28px;border-bottom-right-radius:28px}
-.alert.critical{background:var(--badc);color:var(--onbadc)}
-.alert.info{background:var(--s1);color:var(--ink)}
-.alert .grow{flex:1 1 240px;min-width:0}
-.alert .more{background:color-mix(in srgb,currentColor 14%,transparent)}
+.alerts{position:fixed;top:14px;right:16px;z-index:40;width:min(440px,calc(100vw - 32px));max-height:48vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;pointer-events:none;padding:2px}
+.alerts[hidden]{display:none}
+@keyframes alert-drop{from{opacity:0;transform:translateY(-14px) scale(.97)}to{opacity:1;transform:none}}
+.alert{pointer-events:auto;border-radius:16px;padding:10px 14px;min-height:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:13.5px;font-weight:600;background:color-mix(in srgb,var(--s1) 92%,var(--a3) 8%);color:var(--ink);border:1px solid color-mix(in srgb,var(--a3) 45%,transparent);border-left:4px solid var(--a3);box-shadow:0 10px 28px rgba(0,0,0,.28);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);animation:alert-drop .35s var(--spring) both}
+.alert.critical{background:color-mix(in srgb,var(--s1) 88%,var(--badc) 12%);color:var(--ink);border-color:color-mix(in srgb,var(--bad) 55%,transparent);border-left-color:var(--bad)}
+.alert.info{background:color-mix(in srgb,var(--s1) 94%,var(--p) 6%);color:var(--ink);border-color:color-mix(in srgb,var(--p) 40%,transparent);border-left-color:var(--p)}
+.alert .grow{flex:1 1 200px;min-width:0;line-height:1.35}
+.alert .actions{display:flex;flex-wrap:wrap;gap:6px}
+.alert .more{padding:5px 10px;min-height:0;font-size:12px;border-radius:999px;background:color-mix(in srgb,currentColor 12%,transparent)}
+@media (max-width:720px){.alerts{top:10px;left:12px;right:12px;width:auto}}
 
 /* Activity. */
 .events{display:flex;flex-direction:column;gap:14px}
