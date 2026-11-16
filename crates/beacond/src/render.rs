@@ -511,6 +511,9 @@ pub fn dnsmasq(config: &Config, run: &Path) -> String {
     // dnsmasq must write the lease file and log in Beacon's own folder.
     out.push_str("user=root\n");
     out.push_str("domain-needed\nbogus-priv\nno-resolv\nno-hosts\ncache-size=10000\n");
+    if !config.wan.ipv6 {
+        out.push_str("filter-AAAA\n");
+    }
     for server in &config.dns.upstream {
         writeln!(out, "server={server}").unwrap();
     }

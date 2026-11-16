@@ -21,6 +21,7 @@ weave-web = { git = "https://github.com/maxmaster55/weave-motion" }
 mascot-core = { git = "https://github.com/maxmaster55/material-mascot" }
 weaver-charts = { git = "https://github.com/maxmaster55/weaver-charts", features = ["motion"] }
 weaver-icons = { git = "https://github.com/maxmaster55/weaver-icons", default-features = false, features = ["lucide"] }
+weaver-layout = { git = "https://github.com/maxmaster55/weaver-layout", features = ["motion"] }
 
 [dependencies.web-sys]
 version = "0.3"

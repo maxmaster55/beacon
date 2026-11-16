@@ -36,6 +36,41 @@ pub const SECTIONS: [(&str, &str, &str); 12] = [
     ("system", "Password and system", "settings"),
 ];
 
+const GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
+    (
+        "Network",
+        &[
+            ("home", "Home network", "network"),
+            ("internet", "Internet", "globe"),
+            ("wifi", "Wi-Fi", "wifi"),
+        ],
+    ),
+    (
+        "Services",
+        &[
+            ("dns", "DNS and blocking", "funnel"),
+            ("vpn", "VPN", "lock"),
+            ("name", "Name on the internet", "pencil"),
+        ],
+    ),
+    (
+        "Traffic",
+        &[
+            ("sharing", "Fair sharing", "gauge"),
+            ("routes", "Routes", "cable"),
+        ],
+    ),
+    (
+        "System",
+        &[
+            ("diagnostics", "Diagnostics", "activity"),
+            ("alerts", "Alerts", "triangle-alert"),
+            ("backup", "Backup and versions", "server"),
+            ("system", "Password and system", "settings"),
+        ],
+    ),
+];
+
 #[component]
 pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
     let current = Memo::new(move |_| {
@@ -51,18 +86,28 @@ pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
             <h1 class="enter">"Settings"</h1>
             <div class="row top">
                 <nav class="subnav enter" style="--i:1" id="subnav" aria-label="Settings sections">
-                    {SECTIONS
+                    {GROUPS
                         .iter()
-                        .map(|&(id, label, icon)| {
+                        .map(|&(group, items)| {
                             view! {
-                                <a
-                                    class="sub-link"
-                                    href=format!("#settings/{id}")
-                                    aria-current=move || (current.get() == id).then_some("page")
-                                >
-                                    <Icon name=icon />
-                                    {label}
-                                </a>
+                                <div class="sub-group">
+                                    <span class="sub-head">{group}</span>
+                                    {items
+                                        .iter()
+                                        .map(|&(id, label, icon)| {
+                                            view! {
+                                                <a
+                                                    class="sub-link"
+                                                    href=format!("#settings/{id}")
+                                                    aria-current=move || (current.get() == id).then_some("page")
+                                                >
+                                                    <Icon name=icon />
+                                                    {label}
+                                                </a>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
                             }
                         })
                         .collect_view()}

@@ -1,15 +1,17 @@
 //! The overview: the story, the mascot's card, live figures, who is using
 //! the most, the connections and the history chart.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LAN_BRIDGE};
 use beacon_proto::{Level, Range};
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use weaver_layout::{AnimatedLayout, Rect};
 
 use crate::fmt;
 use crate::mascot::{self, LiveMascot};
-use crate::motion::Spring;
+use crate::motion::{self, Spring};
 use crate::pages::devices::{icon_for, medium_word};
 use crate::store::store;
 use crate::ui::chart::{HistoryChart, Metric};
@@ -68,12 +70,90 @@ fn save_widgets(list: &[String]) {
     }
 }
 
+fn measure_widgets() -> HashMap<String, Rect> {
+    let mut map = HashMap::new();
+    let Some(grid) = document().get_element_by_id("widgets-grid") else { return map };
+    let children = grid.children();
+    for i in 0..children.length() {
+        let Some(el) = children.item(i) else { continue };
+        let Some(id) = el.get_attribute("data-widget") else { continue };
+        let r = el.get_bounding_client_rect();
+        map.insert(id, Rect::new(r.left(), r.top(), r.width(), r.height()));
+    }
+    map
+}
+
+fn full_width_widget(id: &str) -> bool {
+    matches!(id, "figures" | "history" | "activity")
+}
+
+fn widget_label(id: &str) -> &'static str {
+    ALL_WIDGETS
+        .iter()
+        .find(|&&(k, _)| k == id)
+        .map_or("Widget", |&(_, l)| l)
+}
+
 #[component]
 pub fn Overview() -> impl IntoView {
     let active = RwSignal::new(load_widgets());
     let customizing = RwSignal::new(false);
+    let anim = StoredValue::new(AnimatedLayout::<String>::expressive());
+    let ticker = StoredValue::new(None::<u32>);
+    on_cleanup(move || {
+        if let Some(id) = ticker.get_value() {
+            motion::remove_ticker(id);
+        }
+    });
+
+    let run_flip = move |before: HashMap<String, Rect>| {
+        request_animation_frame(move || {
+            let after = measure_widgets();
+            if after.is_empty() {
+                return;
+            }
+            anim.update_value(|layout| {
+                layout.set_reduced_motion(motion::reduced_motion());
+                layout.set_targets(after.iter().map(|(k, r)| (k.clone(), *r)));
+                for (k, old_rect) in &before {
+                    layout.start_from(k, *old_rect);
+                }
+            });
+            if ticker.get_value().is_none() {
+                let id = motion::add_ticker(move |dt| {
+                    let mut moving = false;
+                    anim.update_value(|layout| {
+                        moving = layout.advance(dt);
+                        let Some(grid) = document().get_element_by_id("widgets-grid") else { return };
+                        let children = grid.children();
+                        for i in 0..children.length() {
+                            let Some(el) = children.item(i) else { continue };
+                            let Some(key) = el.get_attribute("data-widget") else { continue };
+                            let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>() else { continue };
+                            if let (Some(now), Some(target)) = (layout.rect(&key), layout.target(&key)) {
+                                let dx = now.x - target.x;
+                                let dy = now.y - target.y;
+                                if dx.abs() > 0.4 || dy.abs() > 0.4 {
+                                    let _ = html_el.style().set_property("translate", &format!("{dx:.1}px {dy:.1}px"));
+                                } else {
+                                    let _ = html_el.style().remove_property("translate");
+                                }
+                            }
+                        }
+                    });
+                    if !moving {
+                        ticker.set_value(None);
+                    }
+                    moving
+                });
+                ticker.set_value(Some(id));
+            }
+        });
+    };
+
     let has = move |id: &'static str| active.with(|list| list.iter().any(|w| w == id));
     let toggle = move |id: &'static str| {
+        let before = measure_widgets();
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| w == id) {
                 list.remove(pos);
@@ -82,6 +162,21 @@ pub fn Overview() -> impl IntoView {
             }
             save_widgets(list);
         });
+        run_flip(before);
+    };
+    let shift = move |id: String, dir: isize| {
+        let before = measure_widgets();
+        active.update(|list| {
+            if let Some(pos) = list.iter().position(|w| *w == id) {
+                let next = (pos as isize + dir).clamp(0, list.len().saturating_sub(1) as isize) as usize;
+                if next != pos {
+                    let item = list.remove(pos);
+                    list.insert(next, item);
+                    save_widgets(list);
+                }
+            }
+        });
+        run_flip(before);
     };
 
     view! {
@@ -100,9 +195,11 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
+                                    let before = measure_widgets();
                                     let all: Vec<String> = ALL_WIDGETS.iter().map(|(k, _)| (*k).to_owned()).collect();
                                     save_widgets(&all);
                                     active.set(all);
+                                    run_flip(before);
                                 }
                             >
                                 "Show all"
@@ -111,9 +208,11 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
+                                    let before = measure_widgets();
                                     let def: Vec<String> = DEFAULT_WIDGETS.iter().map(|k| (*k).to_owned()).collect();
                                     save_widgets(&def);
                                     active.set(def);
+                                    run_flip(before);
                                 }
                             >
                                 "Reset default"
@@ -123,7 +222,7 @@ pub fn Overview() -> impl IntoView {
                             </button>
                         </div>
                     </div>
-                    <p class="note">"Pick which widgets appear on your home overview. Your selection is saved in this browser."</p>
+                    <p class="note">"Toggle widgets below or use ← / → on any widget card to reorder them. Layout transitions use weaver-layout springs."</p>
                     <div class="filters" role="group" aria-label="Available widgets">
                         {ALL_WIDGETS
                             .iter()
@@ -145,50 +244,96 @@ pub fn Overview() -> impl IntoView {
                     </div>
                 </section>
             </Show>
-            <Show when=move || has("figures")>
-                <Figures />
-            </Show>
-            <div class="row">
-                <Show when=move || has("talkers")>
-                    <Talkers />
-                </Show>
-                <Show when=move || has("links")>
-                    <Links />
-                </Show>
-                <Show when=move || has("dns_shield")>
-                    <DnsShieldWidget />
-                </Show>
-                <Show when=move || has("dhcp_pool")>
-                    <DhcpPoolWidget />
-                </Show>
-                <Show when=move || has("wifi_ap")>
-                    <WifiApWidget />
-                </Show>
-                <Show when=move || has("firewall")>
-                    <FirewallWidget />
-                </Show>
-                <Show when=move || has("lookups")>
-                    <LookupsWidget />
-                </Show>
-                <Show when=move || has("vpn")>
-                    <VpnWidget />
-                </Show>
-                <Show when=move || has("quick_actions")>
-                    <QuickActionsWidget />
-                </Show>
+            <div class="row" id="widgets-grid">
+                <For each=move || active.get() key=|id| id.clone() let:id>
+                    {
+                        let slot_class = if full_width_widget(&id) {
+                            "widget-slot full"
+                        } else {
+                            "widget-slot half"
+                        };
+                        let id_up = id.clone();
+                        let id_down = id.clone();
+                        let id_hide = id.clone();
+                        let label = widget_label(&id);
+                        let body = match id.as_str() {
+                            "figures" => Figures().into_any(),
+                            "talkers" => Talkers().into_any(),
+                            "links" => Links().into_any(),
+                            "dns_shield" => DnsShieldWidget().into_any(),
+                            "dhcp_pool" => DhcpPoolWidget().into_any(),
+                            "wifi_ap" => WifiApWidget().into_any(),
+                            "firewall" => FirewallWidget().into_any(),
+                            "lookups" => LookupsWidget().into_any(),
+                            "history" => History().into_any(),
+                            "quick_actions" => QuickActionsWidget().into_any(),
+                            "vpn" => VpnWidget().into_any(),
+                            "activity" => view! {
+                                <section class="panel enter" style="--i:7" aria-label="Recent activity">
+                                    <div class="panel-head">
+                                        <h2>"Recent activity"</h2>
+                                        <a class="more" href="#activity">"See all"</a>
+                                    </div>
+                                    <EventList id="events-recent" limit=4 empty_id="events-recent-empty" />
+                                </section>
+                            }
+                            .into_any(),
+                            _ => ().into_any(),
+                        };
+                        view! {
+                            <div class=slot_class data-widget=id.clone()>
+                                <Show when=move || customizing.get()>
+                                    <div class="widget-bar">
+                                        <b>{label}</b>
+                                        <div class="actions">
+                                            <button
+                                                class="more"
+                                                type="button"
+                                                aria-label="Move widget earlier"
+                                                on:click={
+                                                    let id_up = id_up.clone();
+                                                    move |_| shift(id_up.clone(), -1)
+                                                }
+                                            >
+                                                "← Move"
+                                            </button>
+                                            <button
+                                                class="more"
+                                                type="button"
+                                                aria-label="Move widget later"
+                                                on:click={
+                                                    let id_down = id_down.clone();
+                                                    move |_| shift(id_down.clone(), 1)
+                                                }
+                                            >
+                                                "Move →"
+                                            </button>
+                                            <button
+                                                class="more danger"
+                                                type="button"
+                                                on:click={
+                                                    let id_hide = id_hide.clone();
+                                                    move |_| {
+                                                        let before = measure_widgets();
+                                                        active.update(|list| {
+                                                            list.retain(|w| *w != id_hide);
+                                                            save_widgets(list);
+                                                        });
+                                                        run_flip(before);
+                                                    }
+                                                }
+                                            >
+                                                "Hide"
+                                            </button>
+                                        </div>
+                                    </div>
+                                </Show>
+                                {body}
+                            </div>
+                        }
+                    }
+                </For>
             </div>
-            <Show when=move || has("history")>
-                <History />
-            </Show>
-            <Show when=move || has("activity")>
-                <section class="panel enter" style="--i:7" aria-label="Recent activity">
-                    <div class="panel-head">
-                        <h2>"Recent activity"</h2>
-                        <a class="more" href="#activity">"See all"</a>
-                    </div>
-                    <EventList id="events-recent" limit=4 empty_id="events-recent-empty" />
-                </section>
-            </Show>
         </div>
     }
 }

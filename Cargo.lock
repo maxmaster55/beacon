@@ -242,6 +242,7 @@ dependencies = [
  "weave-web",
  "weaver-charts",
  "weaver-icons",
+ "weaver-layout",
  "web-sys",
 ]
 
@@ -2680,6 +2681,14 @@ dependencies = [
 name = "weaver-icons"
 version = "0.1.0"
 source = "git+https://github.com/maxmaster55/weaver-icons#841ef1aefe275b92144481496b0f34a0b985709b"
+
+[[package]]
+name = "weaver-layout"
+version = "0.1.0"
+source = "git+https://github.com/maxmaster55/weaver-layout#bfcdeb76706d770d34cbeeeae5954450cb908241"
+dependencies = [
+ "weaver-motion",
+]
 
 [[package]]
 name = "weaver-motion"

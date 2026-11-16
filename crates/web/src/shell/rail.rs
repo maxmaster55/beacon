@@ -8,14 +8,11 @@ use crate::theme::{self, THEMES};
 use crate::ui::Icon;
 
 /// Rail item id, label, icon and where it goes.
-const ITEMS: [(&str, &str, &str, &str); 8] = [
+const ITEMS: [(&str, &str, &str, &str); 5] = [
     ("overview", "Overview", "house", "#overview"),
     ("devices", "Devices", "monitor-smartphone", "#devices"),
-    ("internet", "Internet", "globe", "#settings/internet"),
-    ("wifi", "Wi-Fi", "wifi", "#settings/wifi"),
     ("firewall", "Firewall", "shield", "#firewall"),
-    ("dns", "DNS", "funnel", "#settings/dns"),
-    ("vpn", "VPN", "lock", "#settings/vpn"),
+    ("activity", "Activity", "activity", "#activity"),
     ("settings", "Settings", "settings", "#settings/home"),
 ];
 
@@ -31,16 +28,10 @@ pub fn Rail() -> impl IntoView {
                     .iter()
                     .map(|&(id, label, icon, href)| {
                         let on = move || section.with(|s| s == id);
-                        // The bar on a phone has room for the main pages
-                        // only: Settings stands in for its own sections.
-                        let shortcut = matches!(id, "internet" | "wifi" | "dns" | "vpn");
-                        let in_settings = move || id == "settings" && store.route.with(|r| r.page == "settings");
                         view! {
                             <a
                                 class="nav"
                                 class:on=on
-                                class:shortcut=shortcut
-                                class:in-settings=in_settings
                                 href=href
                                 data-nav=id
                                 aria-current=move || on().then_some("page")

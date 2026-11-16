@@ -29,13 +29,11 @@ impl Route {
         }
     }
 
-    /// The rail item to mark: some rail items are settings sections.
+    /// The rail item to mark.
     pub fn section(&self) -> &str {
-        match (self.page, self.arg.as_str()) {
-            ("settings", arg @ ("internet" | "wifi" | "dns" | "vpn")) => arg,
-            ("device", _) => "devices",
-            ("activity", _) => "overview",
-            (page, _) => page,
+        match self.page {
+            "device" => "devices",
+            page => page,
         }
     }
 }
