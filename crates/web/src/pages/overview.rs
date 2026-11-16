@@ -21,6 +21,7 @@ use crate::ui::{Blob, Filters, Icon, Stat};
 
 const EQ_BARS: usize = 14;
 const TALKERS: usize = 5;
+const TALKER_LINGER_MS: f64 = 15_000.0;
 const WIDGETS_KEY: &str = "beacon-widgets";
 
 const ALL_WIDGETS: &[(&str, &str)] = &[
@@ -788,18 +789,95 @@ fn Alert(key: String) -> impl IntoView {
 #[component]
 fn Talkers() -> impl IntoView {
     let store = store();
-    let busiest = Memo::new(move |_| {
-        store.snap.with(|s| {
-            let mut busy: Vec<_> = s.devices.iter().filter(|d| d.online && d.down + d.up > 1000.0).collect();
-            busy.sort_by(|a, b| (b.down + b.up).total_cmp(&(a.down + a.up)));
-            busy.iter().take(TALKERS).map(|d| d.mac.clone()).collect::<Vec<_>>()
-        })
+    let seen_at = StoredValue::new(HashMap::<String, f64>::new());
+    let leaving = RwSignal::new(HashMap::<String, f64>::new());
+    let busiest = RwSignal::new(Vec::<String>::new());
+
+    Effect::new(move |_| {
+        let now = js_sys::Date::now();
+        let next = store.snap.with(|s| {
+            let mut active_candidates: Vec<(String, f64, f64)> = Vec::new();
+            seen_at.update_value(|map| {
+                map.retain(|_, ts| now - *ts < TALKER_LINGER_MS);
+                for d in &s.devices {
+                    let rate = d.down + d.up;
+                    if d.online && rate > 1000.0 {
+                        map.insert(d.mac.clone(), now);
+                    }
+                    if d.online {
+                        if let Some(&ts) = map.get(&d.mac) {
+                            if rate > 1000.0 || now - ts < TALKER_LINGER_MS {
+                                active_candidates.push((d.mac.clone(), rate, ts));
+                            }
+                        }
+                    }
+                }
+            });
+            active_candidates.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            active_candidates
+                .into_iter()
+                .take(TALKERS)
+                .map(|(mac, ..)| mac)
+                .collect::<Vec<_>>()
+        });
+
+        let prev = busiest.get_untracked();
+        let mut combined = next.clone();
+        let mut newly_leaving = Vec::new();
+        leaving.update(|l| {
+            l.retain(|mac, ts| {
+                if next.contains(mac) {
+                    false
+                } else if now - *ts < 240.0 {
+                    combined.push(mac.clone());
+                    true
+                } else {
+                    false
+                }
+            });
+            for mac in &prev {
+                if !next.contains(mac) && !l.contains_key(mac) {
+                    l.insert(mac.clone(), now);
+                    combined.push(mac.clone());
+                    newly_leaving.push(mac.clone());
+                }
+            }
+        });
+        if !newly_leaving.is_empty() {
+            set_timeout(
+                move || {
+                    let now = js_sys::Date::now();
+                    let mut remove = false;
+                    leaving.update(|l| {
+                        let before = l.len();
+                        l.retain(|_, ts| now - *ts < 220.0);
+                        remove = l.len() != before;
+                    });
+                    if remove {
+                        busiest.update(|b| {
+                            let l = leaving.get_untracked();
+                            b.retain(|mac| seen_at.with_value(|m| m.contains_key(mac)) || l.contains_key(mac));
+                        });
+                    }
+                },
+                std::time::Duration::from_millis(240),
+            );
+        }
+        if busiest.get_untracked() != combined {
+            busiest.set(combined);
+        }
     });
+
     let top = Memo::new(move |_| {
-        let first = busiest.with(|b| b.first().cloned());
-        first
-            .and_then(|mac| store.snap.with(|s| s.devices.iter().find(|d| d.mac == mac).map(|d| d.down + d.up)))
-            .unwrap_or(1.0)
+        busiest.with(|list| {
+            list.iter()
+                .filter_map(|mac| store.snap.with(|s| s.devices.iter().find(|d| d.mac == *mac).map(|d| d.down + d.up)))
+                .fold(1000.0_f64, f64::max)
+        })
     });
     view! {
         <section class="panel grow3 enter" style="--i:4" aria-label="Using the most right now">
@@ -810,13 +888,13 @@ fn Talkers() -> impl IntoView {
             <div class="list" id="talkers">
                 <For each=move || busiest.get() key=|mac| mac.clone() let:mac>
                     {
-                        let index = Signal::derive({
-                            let mac = mac.clone();
-                            move || busiest.with(|b| b.iter().position(|m| *m == mac).unwrap_or(0))
+                        let mac_idx = mac.clone();
+                        let index = Signal::derive(move || {
+                            busiest.with(|b| b.iter().position(|m| *m == mac_idx).unwrap_or(0))
                         });
-                        let device = Memo::new({
-                            let mac = mac.clone();
-                            move |_| store.snap.with(|s| s.devices.iter().find(|d| d.mac == mac).cloned())
+                        let mac_dev = mac.clone();
+                        let device = Memo::new(move |_| {
+                            store.snap.with(|s| s.devices.iter().find(|d| d.mac == mac_dev).cloned())
                         });
                         let read = move |f: fn(&beacon_proto::net::Device) -> String| {
                             move || device.with(|d| d.as_ref().map(f).unwrap_or_default())
@@ -826,8 +904,10 @@ fn Talkers() -> impl IntoView {
                             (used / top.get()).clamp(0.02, 1.0)
                         };
                         let icon = Signal::derive(move || device.with(|d| icon_for(d.as_ref().map_or("", |d| &d.kind))));
+                        let mac_leave = mac.clone();
+                        let is_leaving = move || leaving.with(|l| l.contains_key(&mac_leave));
                         view! {
-                            <a class="item" href=format!("#device/{mac}")>
+                            <a class="item" class:leaving=is_leaving href=format!("#device/{mac}")>
                                 <Blob index=index lively=true icon=icon />
                                 <span class="grow">
                                     <b>{read(|d| d.name.clone())}</b>
