@@ -178,14 +178,15 @@ pub fn SheetHost(sheet: Sheet) -> impl IntoView {
                 <div class="actions end">
                     <button
                         class="more"
-                        value="cancel"
-                        formnovalidate
+                        type="button"
+                        on:click=move |_| sheet.close()
                         hidden=move || sheet.spec.with(|s| !s.as_ref().is_some_and(|s| s.cancel))
                     >
                         "Cancel"
                     </button>
                     <button
                         class="primary small"
+                        type="submit"
                         class:danger=move || sheet.spec.with(|s| s.as_ref().is_some_and(|s| s.danger))
                         id="sheet-ok"
                         value="ok"
