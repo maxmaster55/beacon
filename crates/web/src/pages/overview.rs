@@ -164,6 +164,27 @@ pub fn Overview() -> impl IntoView {
         });
         run_flip(before);
     };
+    let dragging = RwSignal::new(None::<String>);
+    let move_to = move |src: String, dst: String| {
+        if src == dst {
+            return;
+        }
+        let before = measure_widgets();
+        let mut changed = false;
+        active.update(|list| {
+            let Some(from) = list.iter().position(|w| *w == src) else { return };
+            let Some(to) = list.iter().position(|w| *w == dst) else { return };
+            if from != to {
+                let item = list.remove(from);
+                list.insert(to, item);
+                save_widgets(list);
+                changed = true;
+            }
+        });
+        if changed {
+            run_flip(before);
+        }
+    };
     let shift = move |id: String, dir: isize| {
         let before = measure_widgets();
         active.update(|list| {
@@ -222,7 +243,7 @@ pub fn Overview() -> impl IntoView {
                             </button>
                         </div>
                     </div>
-                    <p class="note">"Toggle widgets below or use ← / → on any widget card to reorder them. Layout transitions use weaver-layout springs."</p>
+                    <p class="note">"Drag any widget card directly to rearrange it, or toggle widgets below. Layout transitions use weaver-layout springs."</p>
                     <div class="filters" role="group" aria-label="Available widgets">
                         {ALL_WIDGETS
                             .iter()
@@ -252,6 +273,9 @@ pub fn Overview() -> impl IntoView {
                         } else {
                             "widget-slot half"
                         };
+                        let id_drag = id.clone();
+                        let id_over = id.clone();
+                        let id_active = id.clone();
                         let id_up = id.clone();
                         let id_down = id.clone();
                         let id_hide = id.clone();
@@ -281,7 +305,30 @@ pub fn Overview() -> impl IntoView {
                             _ => ().into_any(),
                         };
                         view! {
-                            <div class=slot_class data-widget=id.clone()>
+                            <div
+                                class=slot_class
+                                class:dragging=move || dragging.with(|d| d.as_deref() == Some(id_active.as_str()))
+                                data-widget=id.clone()
+                                draggable="true"
+                                on:dragstart=move |_| {
+                                    dragging.set(Some(id_drag.clone()));
+                                }
+                                on:dragover=move |ev| {
+                                    ev.prevent_default();
+                                    if let Some(src) = dragging.get_untracked() {
+                                        if src != id_over {
+                                            move_to(src, id_over.clone());
+                                        }
+                                    }
+                                }
+                                on:drop=move |ev| {
+                                    ev.prevent_default();
+                                    dragging.set(None);
+                                }
+                                on:dragend=move |_| {
+                                    dragging.set(None);
+                                }
+                            >
                                 <Show when=move || customizing.get()>
                                     <div class="widget-bar">
                                         <b>{label}</b>

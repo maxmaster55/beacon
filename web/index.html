@@ -11,9 +11,9 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto+Flex:opsz,wdth,wght@8..144,25..151,100..1000&display=swap">
-<link rel="stylesheet" href="beacon.css?v=20261116g">
-<link rel="modulepreload" href="pkg/beacon_web.js?v=20261116g">
-<link rel="preload" href="pkg/beacon_web_bg.wasm?v=20261116g" as="fetch" type="application/wasm" crossorigin>
+<link rel="stylesheet" href="beacon.css?v=20261116h">
+<link rel="modulepreload" href="pkg/beacon_web.js?v=20261116h">
+<link rel="preload" href="pkg/beacon_web_bg.wasm?v=20261116h" as="fetch" type="application/wasm" crossorigin>
 <script>
   // Paint in the remembered theme from the first frame, before the app loads.
   try {
@@ -31,8 +31,8 @@
   <noscript><p>Beacon needs JavaScript and WebAssembly.</p></noscript>
 </div>
 <script type="module">
-  import init from "./pkg/beacon_web.js?v=20261116g";
-  init("./pkg/beacon_web_bg.wasm?v=20261116g").catch((error) => {
+  import init from "./pkg/beacon_web.js?v=20261116h";
+  init("./pkg/beacon_web_bg.wasm?v=20261116h").catch((error) => {
     const boot = document.getElementById("boot");
     if (!boot) return;
     boot.classList.add("failed");
