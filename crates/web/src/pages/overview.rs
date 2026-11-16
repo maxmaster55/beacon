@@ -531,7 +531,8 @@ fn SpeedCard() -> impl IntoView {
             });
         });
     }
-    let going_up = move || format!("{} going up", store.snap.with(|s| fmt::rate(s.internet.up_rate)));
+    let up_rate = Spring::follow(0.0, "default", move || store.snap.with(|s| s.internet.up_rate));
+    let going_up = move || format!("{} going up", fmt::rate(up_rate.get().max(0.0)));
     view! {
         <section class="cpu enter" style="--i:1" aria-label="Internet speed right now">
             <div class="card-head"><span>"Downloading"</span><span id="up-text">{going_up}</span></div>
@@ -903,6 +904,10 @@ fn Talkers() -> impl IntoView {
                             let used = device.with(|d| d.as_ref().map_or(0.0, |d| d.down + d.up));
                             (used / top.get()).clamp(0.02, 1.0)
                         };
+                        let bar_spring = Spring::follow(0.02, "default", width);
+                        let rate_spring = Spring::follow(0.0, "default", move || {
+                            device.with(|d| d.as_ref().map_or(0.0, |d| d.down))
+                        });
                         let icon = Signal::derive(move || device.with(|d| icon_for(d.as_ref().map_or("", |d| &d.kind))));
                         let mac_leave = mac.clone();
                         let is_leaving = move || leaving.with(|l| l.contains_key(&mac_leave));
@@ -914,9 +919,9 @@ fn Talkers() -> impl IntoView {
                                     <span class="sub">{read(|d| format!("{} · {}", d.ip, medium_word(d)))}</span>
                                 </span>
                                 <span class="bar" aria-hidden="true">
-                                    <i style:transform=move || format!("scaleX({:.3})", width())></i>
+                                    <i style:transform=move || format!("scaleX({:.3})", bar_spring.get().clamp(0.02, 1.0))></i>
                                 </span>
-                                <span class="rate">{read(|d| fmt::rate(d.down))}</span>
+                                <span class="rate">{move || fmt::rate(rate_spring.get().max(0.0))}</span>
                             </a>
                         }
                     }
@@ -1075,6 +1080,9 @@ fn DnsShieldWidget() -> impl IntoView {
         })
     };
     let records_count = move || store.draft.with(|c| c.dns.records.len());
+    let queries_s = Spring::follow(0.0, "default", move || store.snap.with(|s| s.dns.queries as f64));
+    let blocked_s = Spring::follow(0.0, "default", move || store.snap.with(|s| s.dns.blocked as f64));
+    let listed_s = Spring::follow(0.0, "default", move || store.snap.with(|s| s.dns.listed as f64));
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="DNS shield">
             <div class="panel-head">
@@ -1092,9 +1100,9 @@ fn DnsShieldWidget() -> impl IntoView {
             </div>
             <dl class="facts">
                 <dt>"Lookups today"</dt>
-                <dd>{move || store.snap.with(|s| format!("{} ({} blocked)", s.dns.queries, s.dns.blocked))}</dd>
+                <dd>{move || format!("{:.0} ({:.0} blocked)", queries_s.get().max(0.0), blocked_s.get().max(0.0))}</dd>
                 <dt>"Blocklist domains"</dt>
-                <dd>{move || store.snap.with(|s| s.dns.listed.to_string())}</dd>
+                <dd>{move || format!("{:.0}", listed_s.get().max(0.0))}</dd>
                 <dt>"Upstream resolvers"</dt>
                 <dd class="mono">{upstream}</dd>
                 <dt>"Local DNS records"</dt>
@@ -1156,6 +1164,8 @@ fn DhcpPoolWidget() -> impl IntoView {
         let ratio = (active_leases as f64 / pool_size as f64).clamp(0.0, 1.0);
         (addr, prefix, domain, start, end, hours, reserved, gw, active_leases, pool_size, ratio)
     };
+    let active_s = Spring::follow(0.0, "default", move || stats().8 as f64);
+    let ratio_s = Spring::follow(0.0, "default", move || stats().10);
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="DHCP pool">
             <div class="panel-head">
@@ -1170,12 +1180,12 @@ fn DhcpPoolWidget() -> impl IntoView {
                 <dt>"DHCP range"</dt>
                 <dd class="mono">{move || format!("{} – {} ({}h lease)", stats().3, stats().4, stats().5)}</dd>
                 <dt>"Pool usage"</dt>
-                <dd>{move || format!("{} active of {} addresses ({} reserved)", stats().8, stats().9, stats().6)}</dd>
+                <dd>{move || format!("{:.0} active of {} addresses ({} reserved)", active_s.get().max(0.0), stats().9, stats().6)}</dd>
                 <dt>"Local domain"</dt>
                 <dd class="mono">{move || format!(".{}", stats().2)}</dd>
             </dl>
             <div class="meter">
-                <div class="meter-fill" style:transform=move || format!("scaleX({:.3})", stats().10)></div>
+                <div class="meter-fill" style:transform=move || format!("scaleX({:.3})", ratio_s.get().clamp(0.0, 1.0))></div>
             </div>
         </section>
     }
@@ -1258,6 +1268,8 @@ fn FirewallWidget() -> impl IntoView {
         let (dropped, conns) = store.snap.with(|s| (s.firewall.dropped, s.firewall.connections));
         (forwards, custom_rules, blocked_devs, bedtime_devs, dropped, conns)
     };
+    let conns_s = Spring::follow(0.0, "default", move || store.snap.with(|s| s.firewall.connections as f64));
+    let dropped_s = Spring::follow(0.0, "default", move || store.snap.with(|s| s.firewall.dropped as f64));
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="Firewall and port forwards">
             <div class="panel-head">
@@ -1266,9 +1278,9 @@ fn FirewallWidget() -> impl IntoView {
             </div>
             <dl class="facts">
                 <dt>"Active connections"</dt>
-                <dd>{move || summary().5.to_string()}</dd>
+                <dd>{move || format!("{:.0}", conns_s.get().max(0.0))}</dd>
                 <dt>"WAN packets dropped"</dt>
-                <dd>{move || format!("{} since midnight", summary().4)}</dd>
+                <dd>{move || format!("{:.0} since midnight", dropped_s.get().max(0.0))}</dd>
                 <dt>"Port forwards"</dt>
                 <dd>{move || format!("{} active", summary().0)}</dd>
                 <dt>"Custom rules"</dt>
