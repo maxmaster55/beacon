@@ -358,8 +358,10 @@ impl Real {
                     up_total: up.get(&n.ip).copied().unwrap_or(0),
                     medium: if station.is_some() {
                         wifi
-                    } else {
+                    } else if config.wifi.enabled {
                         Medium::Cable
+                    } else {
+                        Medium::Unknown
                     },
                     signal: station.copied().flatten(),
                     online: n.present,
