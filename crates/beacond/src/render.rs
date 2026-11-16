@@ -233,6 +233,12 @@ pub fn nftables(config: &Config) -> String {
             "\t\toifname \"{wan}\" tcp flags syn tcp option maxseg size set rt mtu"
         )
         .unwrap();
+    } else if config.wan.mode == WanMode::Shared {
+        writeln!(
+            out,
+            "\t\toifname \"{wan}\" tcp flags syn / syn,rst tcp option maxseg size set 1440"
+        )
+        .unwrap();
     }
     // Device rules come first so they also cut connections already open.
     writeln!(out, "\t\tether saddr @blocked oifname \"{wan}\" reject").unwrap();
