@@ -167,10 +167,16 @@ pub fn SheetHost(sheet: Sheet) -> impl IntoView {
             sheet.spec.set(None);
         }
     };
+    let on_submit = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        if let Some(element) = dialog.get_untracked() {
+            element.close_with_return_value("ok");
+        }
+    };
     let part = move |f: fn(&Spec) -> String| move || sheet.spec.with(|s| s.as_ref().map(f).unwrap_or_default());
     view! {
         <dialog class="sheet" id="sheet" node_ref=dialog on:close=on_close aria-labelledby="sheet-title">
-            <form method="dialog" id="sheet-form">
+            <form method="dialog" id="sheet-form" on:submit=on_submit>
                 <h2 id="sheet-title">{part(|s| s.title.clone())}</h2>
                 <div id="sheet-body" class="sheet-body">
                     {move || sheet.spec.with(|s| s.as_ref().map(|s| s.body.run()))}

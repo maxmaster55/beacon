@@ -42,7 +42,7 @@
   <noscript><p>Beacon needs JavaScript and WebAssembly.</p></noscript>
 </div>
 <script type="module">
-  import init from "./pkg/beacon_web.js";
+  import init from "./pkg/beacon_web.js?v=20261116c";
   init().catch((error) => {
     const boot = document.getElementById("boot");
     if (!boot) return;
