@@ -1,10 +1,14 @@
 //! The device list: who is on the network, what each is using, and a
 //! switch for its internet.
 
+use std::collections::HashMap;
+
 use beacon_proto::net::{Config, Device, Medium};
 use leptos::prelude::*;
+use weaver_layout::Rect;
 
 use crate::fmt;
+use crate::motion;
 use crate::store::store;
 use crate::ui::{Blob, Filters, Switch, Tag};
 
@@ -121,7 +125,9 @@ pub fn Devices() -> impl IntoView {
         })
     });
     let none_known = move || store.snap.with(|s| s.devices.is_empty());
-    view! {
+    let flip = motion::FlipGroup::new("dev-list", "data-device");
+    let last_rects = StoredValue::new(HashMap::<String, Rect>::new());
+    let out = view! {
         <div class="page" data-page="devices">
             <div class="apps-head enter">
                 <h1>"Devices"</h1>
@@ -168,7 +174,16 @@ pub fn Devices() -> impl IntoView {
                 </p>
             </section>
         </div>
-    }
+    };
+    Effect::new(move |_| {
+        shown.track();
+        let before = last_rects.get_value();
+        if !before.is_empty() {
+            flip.animate_now(before);
+        }
+        last_rects.set_value(flip.measure());
+    });
+    out
 }
 
 #[component]
@@ -199,7 +214,7 @@ fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>) -> impl IntoView {
     };
     let toggle_mac = mac.clone();
     view! {
-        <div class="item">
+        <div class="item" data-device=mac.clone()>
             <Blob
                 index=index
                 lively=Signal::derive(move || online() && !is_blocked.get())

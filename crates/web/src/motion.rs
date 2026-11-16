@@ -320,12 +320,13 @@ impl FlipGroup {
         let Some(container) = document().get_element_by_id(self.container_id) else {
             return map;
         };
+        let cr = container.get_bounding_client_rect();
         let children = container.children();
         for i in 0..children.length() {
             let Some(el) = children.item(i) else { continue };
             let Some(id) = el.get_attribute(self.attr) else { continue };
             let r = el.get_bounding_client_rect();
-            let raw = Rect::new(r.left(), r.top(), r.width(), r.height());
+            let raw = Rect::new(r.left() - cr.left(), r.top() - cr.top(), r.width(), r.height());
             map.insert(id.clone(), layout.strip_offset(&id, raw, Self::EPSILON));
         }
         map
@@ -350,33 +351,39 @@ impl FlipGroup {
         }
     }
 
-    /// Runs a spring FLIP transition from `before` rects to the post-update DOM positions.
+    /// Runs a spring FLIP transition immediately from `before` rects to the current DOM positions.
+    pub fn animate_now(&self, before: HashMap<String, Rect>) {
+        let this = *self;
+        let after = this.layout.with_value(|layout| this.measure_with(layout));
+        if after.is_empty() {
+            return;
+        }
+        this.layout.update_value(|layout| {
+            layout.set_reduced_motion(reduced_motion());
+            layout.transition(&before, after);
+            this.apply_with(layout);
+        });
+        if this.ticker.get_value().is_none() {
+            let id = add_ticker(move |dt| {
+                let mut moving = false;
+                this.layout.update_value(|layout| {
+                    moving = layout.advance(dt);
+                    this.apply_with(layout);
+                });
+                if !moving {
+                    this.ticker.set_value(None);
+                }
+                moving
+            });
+            this.ticker.set_value(Some(id));
+        }
+    }
+
+    /// Runs a spring FLIP transition from `before` rects on the next microtask.
     pub fn animate_from(&self, before: HashMap<String, Rect>) {
         let this = *self;
         wasm_bindgen_futures::spawn_local(async move {
-            let after = this.layout.with_value(|layout| this.measure_with(layout));
-            if after.is_empty() {
-                return;
-            }
-            this.layout.update_value(|layout| {
-                layout.set_reduced_motion(reduced_motion());
-                layout.transition(&before, after);
-                this.apply_with(layout);
-            });
-            if this.ticker.get_value().is_none() {
-                let id = add_ticker(move |dt| {
-                    let mut moving = false;
-                    this.layout.update_value(|layout| {
-                        moving = layout.advance(dt);
-                        this.apply_with(layout);
-                    });
-                    if !moving {
-                        this.ticker.set_value(None);
-                    }
-                    moving
-                });
-                this.ticker.set_value(Some(id));
-            }
+            this.animate_now(before);
         });
     }
 }

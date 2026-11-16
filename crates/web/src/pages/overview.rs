@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LAN_BRIDGE};
 use beacon_proto::{Level, Range};
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use weaver_layout::DragReorder;
 
 use crate::fmt;
@@ -724,6 +723,7 @@ fn Alert(key: String) -> impl IntoView {
 fn Talkers() -> impl IntoView {
     let store = store();
     let flip = motion::FlipGroup::new("talkers", "data-device");
+    let pending_before = StoredValue::new(None::<HashMap<String, weaver_layout::Rect>>);
     let seen_at = StoredValue::new(HashMap::<String, f64>::new());
     let appeared = StoredValue::new(HashSet::<String>::new());
     let last_next = StoredValue::new(Vec::<String>::new());
@@ -807,21 +807,19 @@ fn Talkers() -> impl IntoView {
                         remove = l.len() != before;
                     });
                     if remove {
-                        let before = flip.measure();
+                        pending_before.set_value(Some(flip.measure()));
                         busiest.update(|b| {
                             let l = leaving.get_untracked();
                             last_next.with_value(|n| b.retain(|mac| n.contains(mac) || l.contains_key(mac)));
                         });
-                        flip.animate_from(before);
                     }
                 },
                 std::time::Duration::from_millis(240),
             );
         }
         if busiest.get_untracked() != combined {
-            let before = flip.measure();
+            pending_before.set_value(Some(flip.measure()));
             busiest.set(combined);
-            flip.animate_from(before);
         }
     });
 
@@ -832,7 +830,7 @@ fn Talkers() -> impl IntoView {
                 .fold(1000.0_f64, f64::max)
         })
     });
-    view! {
+    let out = view! {
         <section class="panel grow3 enter" style="--i:4" aria-label="Using the most right now">
             <div class="panel-head">
                 <h2>"Using the most right now"</h2>
@@ -889,7 +887,14 @@ fn Talkers() -> impl IntoView {
                 "No device is using the internet right now."
             </p>
         </section>
-    }
+    };
+    Effect::new(move |_| {
+        busiest.track();
+        if let Some(before) = pending_before.try_update_value(|v| v.take()).flatten() {
+            flip.animate_now(before);
+        }
+    });
+    out
 }
 
 /// The connections, by the part each plays.
