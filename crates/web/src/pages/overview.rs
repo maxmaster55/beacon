@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use beacon_proto::net::{ClientMsg, Medium, Role, LAN_BRIDGE};
+use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LAN_BRIDGE};
 use beacon_proto::{Level, Range};
 use leptos::prelude::*;
 
@@ -13,34 +13,182 @@ use crate::motion::Spring;
 use crate::pages::devices::{icon_for, medium_word};
 use crate::store::store;
 use crate::ui::chart::{HistoryChart, Metric};
+use crate::ui::controls::Switch;
 use crate::ui::events::EventList;
 use crate::ui::{Blob, Filters, Icon, Stat};
 
 const EQ_BARS: usize = 14;
 const TALKERS: usize = 5;
+const WIDGETS_KEY: &str = "beacon-widgets";
+
+const ALL_WIDGETS: &[(&str, &str)] = &[
+    ("figures", "Key figures"),
+    ("talkers", "Top bandwidth"),
+    ("links", "Connections"),
+    ("dns_shield", "DNS shield"),
+    ("dhcp_pool", "DHCP pool"),
+    ("wifi_ap", "APs & Wi-Fi"),
+    ("firewall", "Firewall & forwards"),
+    ("lookups", "Live DNS lookups"),
+    ("history", "History chart"),
+    ("quick_actions", "Quick actions"),
+    ("vpn", "VPN peers"),
+    ("activity", "Recent activity"),
+];
+
+const DEFAULT_WIDGETS: &[&str] = &[
+    "figures",
+    "talkers",
+    "links",
+    "dns_shield",
+    "dhcp_pool",
+    "wifi_ap",
+    "firewall",
+    "history",
+    "quick_actions",
+    "activity",
+];
+
+fn load_widgets() -> Vec<String> {
+    window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|s| s.get_item(WIDGETS_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| DEFAULT_WIDGETS.iter().map(|s| (*s).to_owned()).collect())
+}
+
+fn save_widgets(list: &[String]) {
+    if let Some(storage) = window().local_storage().ok().flatten() {
+        if let Ok(json) = serde_json::to_string(list) {
+            let _ = storage.set_item(WIDGETS_KEY, &json);
+        }
+    }
+}
 
 #[component]
 pub fn Overview() -> impl IntoView {
+    let active = RwSignal::new(load_widgets());
+    let customizing = RwSignal::new(false);
+    let has = move |id: &'static str| active.with(|list| list.iter().any(|w| w == id));
+    let toggle = move |id: &'static str| {
+        active.update(|list| {
+            if let Some(pos) = list.iter().position(|w| w == id) {
+                list.remove(pos);
+            } else {
+                list.push(id.to_owned());
+            }
+            save_widgets(list);
+        });
+    };
+
     view! {
         <div class="page" data-page="overview">
             <div class="row">
-                <Hero />
+                <Hero customizing=customizing active_count=Signal::derive(move || active.with(Vec::len)) />
                 <SpeedCard />
             </div>
             <Alerts />
-            <Figures />
+            <Show when=move || customizing.get()>
+                <section class="panel enter" aria-label="Customize widgets">
+                    <div class="panel-head">
+                        <h2>"Customize home widgets"</h2>
+                        <div class="actions">
+                            <button
+                                class="more"
+                                type="button"
+                                on:click=move |_| {
+                                    let all: Vec<String> = ALL_WIDGETS.iter().map(|(k, _)| (*k).to_owned()).collect();
+                                    save_widgets(&all);
+                                    active.set(all);
+                                }
+                            >
+                                "Show all"
+                            </button>
+                            <button
+                                class="more"
+                                type="button"
+                                on:click=move |_| {
+                                    let def: Vec<String> = DEFAULT_WIDGETS.iter().map(|k| (*k).to_owned()).collect();
+                                    save_widgets(&def);
+                                    active.set(def);
+                                }
+                            >
+                                "Reset default"
+                            </button>
+                            <button class="primary small" type="button" on:click=move |_| customizing.set(false)>
+                                "Done"
+                            </button>
+                        </div>
+                    </div>
+                    <p class="note">"Pick which widgets appear on your home overview. Your selection is saved in this browser."</p>
+                    <div class="filters" role="group" aria-label="Available widgets">
+                        {ALL_WIDGETS
+                            .iter()
+                            .map(|(id, label)| {
+                                let id = *id;
+                                let label = *label;
+                                view! {
+                                    <button
+                                        class="filter"
+                                        type="button"
+                                        aria-pressed=move || has(id).to_string()
+                                        on:click=move |_| toggle(id)
+                                    >
+                                        {label}
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                </section>
+            </Show>
+            <Show when=move || has("figures")>
+                <Figures />
+            </Show>
             <div class="row">
-                <Talkers />
-                <Links />
+                <Show when=move || has("talkers")>
+                    <Talkers />
+                </Show>
+                <Show when=move || has("links")>
+                    <Links />
+                </Show>
+                <Show when=move || has("dns_shield")>
+                    <DnsShieldWidget />
+                </Show>
+                <Show when=move || has("dhcp_pool")>
+                    <DhcpPoolWidget />
+                </Show>
+                <Show when=move || has("wifi_ap")>
+                    <WifiApWidget />
+                </Show>
+                <Show when=move || has("firewall")>
+                    <FirewallWidget />
+                </Show>
+                <Show when=move || has("lookups")>
+                    <LookupsWidget />
+                </Show>
+                <Show when=move || has("vpn")>
+                    <VpnWidget />
+                </Show>
+                <Show when=move || has("quick_actions")>
+                    <QuickActionsWidget />
+                </Show>
             </div>
-            <History />
-            <section class="panel enter" style="--i:7" aria-label="Recent activity">
-                <div class="panel-head">
-                    <h2>"Recent activity"</h2>
-                    <a class="more" href="#activity">"See all"</a>
-                </div>
-                <EventList id="events-recent" limit=4 empty_id="events-recent-empty" />
-            </section>
+            <Show when=move || has("history")>
+                <History />
+            </Show>
+            <Show when=move || has("activity")>
+                <section class="panel enter" style="--i:7" aria-label="Recent activity">
+                    <div class="panel-head">
+                        <h2>"Recent activity"</h2>
+                        <a class="more" href="#activity">"See all"</a>
+                    </div>
+                    <EventList id="events-recent" limit=4 empty_id="events-recent-empty" />
+                </section>
+            </Show>
         </div>
     }
 }
@@ -103,7 +251,7 @@ fn story() -> (String, String) {
 }
 
 #[component]
-fn Hero() -> impl IntoView {
+fn Hero(customizing: RwSignal<bool>, active_count: Signal<usize>) -> impl IntoView {
     let store = store();
     let story = Memo::new(move |_| story());
     let host = move || store.snap.with(|s| if s.host.is_empty() { "Beacon".to_owned() } else { s.host.clone() });
@@ -125,6 +273,14 @@ fn Hero() -> impl IntoView {
                     <span class="chip" id="wan-address" hidden=move || address().is_empty()>
                         {move || format!("Internet {}", address())}
                     </span>
+                    <button
+                        class="chip"
+                        class:solid=move || customizing.get()
+                        type="button"
+                        on:click=move |_| customizing.update(|v| *v = !*v)
+                    >
+                        {move || format!("Widgets ({}/{})", active_count.get(), ALL_WIDGETS.len())}
+                    </button>
                     <span class="chip" id="demo" hidden=move || !store.demo.get()>"Simulated network"</span>
                 </div>
                 <h1 id="headline">{move || story.get().0}</h1>
@@ -627,6 +783,338 @@ fn History() -> impl IntoView {
                 </div>
             </div>
             <HistoryChart metric=metric />
+        </section>
+    }
+}
+
+#[component]
+fn DnsShieldWidget() -> impl IntoView {
+    let store = store();
+    let ads = Signal::derive(move || store.draft.with(|c| c.dns.block_ads));
+    let adult = Signal::derive(move || store.draft.with(|c| c.dns.block_adult));
+    let upstream = move || {
+        store.draft.with(|c| {
+            if c.dns.upstream.is_empty() {
+                "None".to_owned()
+            } else {
+                c.dns.upstream.join(", ")
+            }
+        })
+    };
+    let records_count = move || store.draft.with(|c| c.dns.records.len());
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="DNS shield">
+            <div class="panel-head">
+                <h2>"DNS shield"</h2>
+                <div class="actions">
+                    <button
+                        class="more"
+                        type="button"
+                        on:click=move |_| store.request(ClientMsg::UpdateLists)
+                    >
+                        "Update lists"
+                    </button>
+                    <a class="more" href="#settings/dns">"DNS settings"</a>
+                </div>
+            </div>
+            <dl class="facts">
+                <dt>"Lookups today"</dt>
+                <dd>{move || store.snap.with(|s| format!("{} ({} blocked)", s.dns.queries, s.dns.blocked))}</dd>
+                <dt>"Blocklist domains"</dt>
+                <dd>{move || store.snap.with(|s| s.dns.listed.to_string())}</dd>
+                <dt>"Upstream resolvers"</dt>
+                <dd class="mono">{upstream}</dd>
+                <dt>"Local DNS records"</dt>
+                <dd>{move || format!("{} configured", records_count())}</dd>
+            </dl>
+            <div class="list">
+                <div class="setrow">
+                    <div class="setrow-text">
+                        <b>"Block ads and trackers"</b>
+                        <p>"Stops known ad and telemetry domains across all home devices."</p>
+                    </div>
+                    <Switch
+                        label="Block ads and trackers"
+                        on=ads
+                        toggle=Callback::new(move |()| {
+                            let next = !ads.get_untracked();
+                            store.edit(|c| c.dns.block_ads = next);
+                        })
+                    />
+                </div>
+                <div class="setrow">
+                    <div class="setrow-text">
+                        <b>"Block adult sites"</b>
+                        <p>"Filters adult domains network-wide."</p>
+                    </div>
+                    <Switch
+                        label="Block adult sites"
+                        on=adult
+                        toggle=Callback::new(move |()| {
+                            let next = !adult.get_untracked();
+                            store.edit(|c| c.dns.block_adult = next);
+                        })
+                    />
+                </div>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn DhcpPoolWidget() -> impl IntoView {
+    let store = store();
+    let stats = move || {
+        let (addr, prefix, domain, start, end, hours, reserved, gw) = store.draft.with(|c| {
+            (
+                c.lan.address.clone(),
+                c.lan.prefix,
+                c.lan.domain.clone(),
+                c.dhcp.start.clone(),
+                c.dhcp.end.clone(),
+                c.dhcp.lease_hours,
+                c.devices.iter().filter(|d| !d.fixed_ip.is_empty()).count(),
+                c.wan.gateway.clone(),
+            )
+        });
+        let parse_last = |ip: &str| ip.rsplit('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let pool_size = parse_last(&end).saturating_sub(parse_last(&start)).saturating_add(1).max(1);
+        let active_leases = store.snap.with(|s| s.devices.iter().filter(|d| d.online && !d.ip.is_empty()).count()) as u32;
+        let ratio = (active_leases as f64 / pool_size as f64).clamp(0.0, 1.0);
+        (addr, prefix, domain, start, end, hours, reserved, gw, active_leases, pool_size, ratio)
+    };
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="DHCP pool">
+            <div class="panel-head">
+                <h2>"DHCP & subnet"</h2>
+                <a class="more" href="#settings/lan">"Home network"</a>
+            </div>
+            <dl class="facts">
+                <dt>"Router address"</dt>
+                <dd class="mono">{move || format!("{}/{}", stats().0, stats().1)}</dd>
+                <dt>"Upstream gateway"</dt>
+                <dd class="mono">{move || if stats().7.is_empty() { "Direct".to_owned() } else { stats().7 }}</dd>
+                <dt>"DHCP range"</dt>
+                <dd class="mono">{move || format!("{} – {} ({}h lease)", stats().3, stats().4, stats().5)}</dd>
+                <dt>"Pool usage"</dt>
+                <dd>{move || format!("{} active of {} addresses ({} reserved)", stats().8, stats().9, stats().6)}</dd>
+                <dt>"Local domain"</dt>
+                <dd class="mono">{move || format!(".{}", stats().2)}</dd>
+            </dl>
+            <div class="meter">
+                <div class="meter-fill" style:transform=move || format!("scaleX({:.3})", stats().10)></div>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn WifiApWidget() -> impl IntoView {
+    let store = store();
+    let infra = move || {
+        let rules = store.draft.with(|c| c.devices.clone());
+        store.snap.with(|s| {
+            s.devices
+                .iter()
+                .filter(|d| {
+                    let role = rules.iter().find(|r| r.mac == d.mac).map(|r| r.role).unwrap_or_default();
+                    matches!(role, DeviceRole::Ap | DeviceRole::Modem) || d.ip == "10.10.10.1"
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    let counts = move || {
+        store.snap.with(|s| {
+            let wifi = s.devices.iter().filter(|d| d.online && matches!(d.medium, Medium::Wifi2 | Medium::Wifi5)).count();
+            let cable = s.devices.iter().filter(|d| d.online && d.medium == Medium::Cable).count();
+            (wifi, cable)
+        })
+    };
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="Access points and Wi-Fi">
+            <div class="panel-head">
+                <h2>"Access points & Wi-Fi"</h2>
+                <a class="more" href="#devices">"Devices"</a>
+            </div>
+            <p class="note">
+                {move || {
+                    let (w, c) = counts();
+                    format!("{w} wireless clients and {c} wired infrastructure nodes online.")
+                }}
+            </p>
+            <div class="list">
+                <For each=infra key=|d| d.mac.clone() let:d>
+                    {
+                        let role_tag = store.draft.with(|c| {
+                            match c.rule_for(&d.mac).map(|r| r.role).unwrap_or_default() {
+                                DeviceRole::Ap => "AP",
+                                DeviceRole::Modem => "Modem",
+                                _ => "Router",
+                            }
+                        });
+                        view! {
+                            <a class="item" href=format!("#device/{}", d.mac)>
+                                <span class=if d.online { "dot" } else { "dot off" }></span>
+                                <span class="grow">
+                                    <b>{d.name.clone()}</b>
+                                    <span class="sub">{format!("{} · {}", d.ip, d.mac)}</span>
+                                </span>
+                                <span class=if d.online { "tag on" } else { "tag" }>{role_tag}</span>
+                            </a>
+                        }
+                    }
+                </For>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn FirewallWidget() -> impl IntoView {
+    let store = store();
+    let summary = move || {
+        let (forwards, custom_rules, blocked_devs, bedtime_devs) = store.draft.with(|c| {
+            (
+                c.firewall.forwards.iter().filter(|f| f.enabled).count(),
+                c.firewall.rules.iter().filter(|r| r.enabled).count(),
+                c.devices.iter().filter(|d| d.blocked).count(),
+                c.devices.iter().filter(|d| d.bedtime).count(),
+            )
+        });
+        let (dropped, conns) = store.snap.with(|s| (s.firewall.dropped, s.firewall.connections));
+        (forwards, custom_rules, blocked_devs, bedtime_devs, dropped, conns)
+    };
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="Firewall and port forwards">
+            <div class="panel-head">
+                <h2>"Firewall & forwards"</h2>
+                <a class="more" href="#settings/firewall">"Firewall"</a>
+            </div>
+            <dl class="facts">
+                <dt>"Active connections"</dt>
+                <dd>{move || summary().5.to_string()}</dd>
+                <dt>"WAN packets dropped"</dt>
+                <dd>{move || format!("{} since midnight", summary().4)}</dd>
+                <dt>"Port forwards"</dt>
+                <dd>{move || format!("{} active", summary().0)}</dd>
+                <dt>"Custom rules"</dt>
+                <dd>{move || format!("{} active", summary().1)}</dd>
+                <dt>"Device restrictions"</dt>
+                <dd>{move || format!("{} blocked · {} with bedtime", summary().2, summary().3)}</dd>
+            </dl>
+        </section>
+    }
+}
+
+#[component]
+fn LookupsWidget() -> impl IntoView {
+    let store = store();
+    Effect::new(move |_| store.request(ClientMsg::Lookups));
+    let recent = move || {
+        store.lookups.with(|list| list.iter().take(5).cloned().collect::<Vec<_>>())
+    };
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="Live DNS lookups">
+            <div class="panel-head">
+                <h2>"Live DNS lookups"</h2>
+                <button class="more" type="button" on:click=move |_| store.request(ClientMsg::Lookups)>
+                    "Refresh"
+                </button>
+            </div>
+            <div class="list">
+                <For each=recent key=|l| (l.time, l.name.clone(), l.client.clone()) let:item>
+                    <div class="item">
+                        <span class="grow">
+                            <b class="mono">{item.name.clone()}</b>
+                            <span class="sub">{format!("asked by {} · {}", item.client, fmt::clock(item.time))}</span>
+                        </span>
+                        <span class=if item.blocked { "tag bad verdict" } else { "tag verdict" }>
+                            {if item.blocked { "Blocked" } else { "Allowed" }}
+                        </span>
+                    </div>
+                </For>
+                <Show when=move || recent().is_empty()>
+                    <p class="empty">"No recent DNS queries recorded yet."</p>
+                </Show>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn VpnWidget() -> impl IntoView {
+    let store = store();
+    let vpn_info = move || {
+        store.draft.with(|c| (c.vpn.enabled, c.vpn.port, c.vpn.address.clone(), c.vpn.peers.len()))
+    };
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="WireGuard VPN">
+            <div class="panel-head">
+                <h2>"WireGuard VPN"</h2>
+                <a class="more" href="#settings/vpn">"Configure VPN"</a>
+            </div>
+            <dl class="facts">
+                <dt>"Status"</dt>
+                <dd>{move || if vpn_info().0 { "Enabled" } else { "Off" }}</dd>
+                <dt>"UDP port"</dt>
+                <dd class="mono">{move || vpn_info().1.to_string()}</dd>
+                <dt>"VPN subnet"</dt>
+                <dd class="mono">{move || vpn_info().2}</dd>
+                <dt>"Configured peers"</dt>
+                <dd>{move || format!("{} peers", vpn_info().3)}</dd>
+            </dl>
+        </section>
+    }
+}
+
+#[component]
+fn QuickActionsWidget() -> impl IntoView {
+    let store = store();
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="Quick actions">
+            <div class="panel-head">
+                <h2>"Quick actions & files"</h2>
+                <a class="more" href="#settings/system">"System"</a>
+            </div>
+            <p class="note">"Inspect the live system configs Beacon generates or run quick diagnostics."</p>
+            <div class="actions">
+                <button
+                    class="more"
+                    type="button"
+                    on:click=move |_| store.request(ClientMsg::Diagnose { probe: Probe::Ping, target: "1.1.1.1".into() })
+                >
+                    "Ping 1.1.1.1"
+                </button>
+                <button
+                    class="more"
+                    type="button"
+                    on:click=move |_| store.request(ClientMsg::ShowFile { kind: FileKind::Nftables, draft: false })
+                >
+                    "nftables.conf"
+                </button>
+                <button
+                    class="more"
+                    type="button"
+                    on:click=move |_| store.request(ClientMsg::ShowFile { kind: FileKind::Dnsmasq, draft: false })
+                >
+                    "dnsmasq.conf"
+                </button>
+                <button
+                    class="more"
+                    type="button"
+                    on:click=move |_| store.request(ClientMsg::ShowFile { kind: FileKind::Networkd, draft: false })
+                >
+                    "networkd units"
+                </button>
+                <button
+                    class="more"
+                    type="button"
+                    on:click=move |_| store.request(ClientMsg::ShowFile { kind: FileKind::Export, draft: false })
+                >
+                    "Export JSON"
+                </button>
+            </div>
         </section>
     }
 }
