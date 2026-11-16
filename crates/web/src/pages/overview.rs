@@ -20,7 +20,10 @@ use crate::ui::{Blob, Filters, Icon, Stat};
 
 const EQ_BARS: usize = 14;
 const TALKERS: usize = 5;
+/// How long a device stays listed after it stops using the internet.
 const TALKER_LINGER_MS: f64 = 15_000.0;
+/// How much more a device outside the list must use to replace one in it.
+const TALKER_STICKINESS: f64 = 1.25;
 const WIDGETS_KEY: &str = "beacon-widgets";
 
 const ALL_WIDGETS: &[(&str, &str)] = &[
@@ -85,12 +88,11 @@ fn widget_label(id: &str) -> &'static str {
 pub fn Overview() -> impl IntoView {
     let active = RwSignal::new(load_widgets());
     let customizing = RwSignal::new(false);
-    let flip = motion::FlipGroup::new("widgets-grid", "data-widget");
+    let flip = motion::FlipGroup::watch("widgets-grid", "data-widget");
     let reorder = StoredValue::new(DragReorder::<String>::new());
 
     let has = move |id: &'static str| active.with(|list| list.iter().any(|w| w == id));
     let toggle = move |id: &'static str| {
-        let before = flip.measure();
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| w == id) {
                 list.remove(pos);
@@ -99,11 +101,9 @@ pub fn Overview() -> impl IntoView {
             }
             save_widgets(list);
         });
-        flip.animate_from(before);
     };
     let dragging = RwSignal::new(None::<String>);
     let shift = move |id: String, dir: isize| {
-        let before = flip.measure();
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| *w == id) {
                 let next = (pos as isize + dir).clamp(0, list.len().saturating_sub(1) as isize) as usize;
@@ -114,7 +114,6 @@ pub fn Overview() -> impl IntoView {
                 }
             }
         });
-        flip.animate_from(before);
     };
 
     view! {
@@ -133,11 +132,9 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
-                                    let before = flip.measure();
                                     let all: Vec<String> = ALL_WIDGETS.iter().map(|(k, _)| (*k).to_owned()).collect();
                                     save_widgets(&all);
                                     active.set(all);
-                                    flip.animate_from(before);
                                 }
                             >
                                 "Show all"
@@ -146,11 +143,9 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
-                                    let before = flip.measure();
                                     let def: Vec<String> = DEFAULT_WIDGETS.iter().map(|k| (*k).to_owned()).collect();
                                     save_widgets(&def);
                                     active.set(def);
-                                    flip.animate_from(before);
                                 }
                             >
                                 "Reset default"
@@ -237,21 +232,16 @@ pub fn Overview() -> impl IntoView {
                                     if !reorder.with_value(|r| r.can_consider(&id_over, now)) {
                                         return;
                                     }
-                                    let before = flip.measure();
-                                    let px = f64::from(ev.client_x());
-                                    let py = f64::from(ev.client_y());
-                                    let mut changed = false;
+                                    // Where the widgets are laid out, to tell which one the pointer is over.
+                                    let rects = flip.measure();
+                                    let (px, py) = flip.local(f64::from(ev.client_x()), f64::from(ev.client_y()));
                                     active.update(|list| {
                                         reorder.update_value(|r| {
-                                            if r.reorder(list, &id_over, &before, px, py, now) {
+                                            if r.reorder(list, &id_over, &rects, px, py, now) {
                                                 save_widgets(list);
-                                                changed = true;
                                             }
                                         });
                                     });
-                                    if changed {
-                                        flip.animate_from(before);
-                                    }
                                 }
                                 on:drop=move |ev| {
                                     ev.prevent_default();
@@ -295,12 +285,10 @@ pub fn Overview() -> impl IntoView {
                                                 on:click={
                                                     let id_hide = id_hide.clone();
                                                     move |_| {
-                                                        let before = flip.measure();
                                                         active.update(|list| {
                                                             list.retain(|w| *w != id_hide);
                                                             save_widgets(list);
                                                         });
-                                                        flip.animate_from(before);
                                                     }
                                                 }
                                             >
@@ -718,111 +706,57 @@ fn Alert(key: String) -> impl IntoView {
     }
 }
 
-/// Who is using the most right now.
+/// Who is using the most right now. A device keeps its row for as long as
+/// it is listed: the row moves when the ranking changes, and only appears
+/// or fades out when the device joins or leaves the list.
 #[component]
 fn Talkers() -> impl IntoView {
     let store = store();
-    let flip = motion::FlipGroup::new("talkers", "data-device");
-    let pending_before = StoredValue::new(None::<HashMap<String, weaver_layout::Rect>>);
+    motion::FlipGroup::watch("talkers", "data-device");
+    let listed = motion::Presence::new();
+    // When each device last used the internet.
     let seen_at = StoredValue::new(HashMap::<String, f64>::new());
-    let appeared = StoredValue::new(HashSet::<String>::new());
-    let last_next = StoredValue::new(Vec::<String>::new());
-    let leaving = RwSignal::new(HashMap::<String, f64>::new());
-    let busiest = RwSignal::new(Vec::<String>::new());
 
     Effect::new(move |_| {
         let now = js_sys::Date::now();
-        let (next, online_set) = store.snap.with(|s| {
-            let online_set: HashSet<String> = s
-                .devices
-                .iter()
-                .filter(|d| d.online)
-                .map(|d| d.mac.clone())
-                .collect();
-            let mut active_candidates: Vec<(String, f64, f64)> = Vec::new();
-            seen_at.update_value(|map| {
-                map.retain(|mac, ts| online_set.contains(mac) && now - *ts < TALKER_LINGER_MS);
-                for d in &s.devices {
+        let next = store.snap.with(|s| {
+            let online: HashSet<&str> = s.devices.iter().filter(|d| d.online).map(|d| d.mac.as_str()).collect();
+            // Each candidate's address, what it uses now, and when it last used anything.
+            let mut candidates: Vec<(String, f64, f64)> = Vec::new();
+            seen_at.update_value(|seen| {
+                seen.retain(|mac, at| online.contains(mac.as_str()) && now - *at < TALKER_LINGER_MS);
+                for d in s.devices.iter().filter(|d| d.online) {
                     let rate = d.down + d.up;
-                    if d.online && rate > 1000.0 {
-                        map.insert(d.mac.clone(), now);
+                    if rate > 1000.0 {
+                        seen.insert(d.mac.clone(), now);
                     }
-                    if d.online {
-                        if let Some(&ts) = map.get(&d.mac) {
-                            if rate > 1000.0 || now - ts < TALKER_LINGER_MS {
-                                active_candidates.push((d.mac.clone(), rate, ts));
-                            }
-                        }
+                    if let Some(&at) = seen.get(&d.mac) {
+                        candidates.push((d.mac.clone(), rate, at));
                     }
                 }
             });
-            active_candidates.sort_by(|a, b| {
-                b.1.total_cmp(&a.1)
-                    .then_with(|| b.2.total_cmp(&a.2))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            let next = active_candidates
+            let busiest_first = |a: &(String, f64, f64), b: &(String, f64, f64)| {
+                b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
+            };
+            // Who is listed: a device already shown is only replaced by one
+            // using clearly more, so two that are close do not keep trading places.
+            let mut weighted: Vec<_> = candidates
                 .into_iter()
-                .take(TALKERS)
-                .map(|(mac, ..)| mac)
-                .collect::<Vec<_>>();
-            (next, online_set)
+                .map(|(mac, rate, at)| {
+                    let weight = if listed.is_listed(&mac) { rate * TALKER_STICKINESS } else { rate };
+                    ((mac, rate, at), weight)
+                })
+                .collect();
+            weighted.sort_by(|(a, a_weight), (b, b_weight)| b_weight.total_cmp(a_weight).then_with(|| busiest_first(a, b)));
+            weighted.truncate(TALKERS);
+            // The order they are listed in.
+            weighted.sort_by(|(a, _), (b, _)| busiest_first(a, b));
+            weighted.into_iter().map(|((mac, ..), _)| mac).collect::<Vec<_>>()
         });
-
-        appeared.update_value(|a| a.retain(|mac| online_set.contains(mac)));
-        last_next.set_value(next.clone());
-
-        let prev = busiest.get_untracked();
-        let mut combined = next.clone();
-        let mut newly_leaving = Vec::new();
-        leaving.update(|l| {
-            l.retain(|mac, ts| {
-                if next.contains(mac) || online_set.contains(mac) {
-                    false
-                } else if now - *ts < 240.0 {
-                    combined.push(mac.clone());
-                    true
-                } else {
-                    false
-                }
-            });
-            for mac in &prev {
-                // Only animate hiding when the device disappears for good (goes offline),
-                // not when it is merely idle or bumped out of the top list while still online.
-                if !next.contains(mac) && !online_set.contains(mac) && !l.contains_key(mac) {
-                    l.insert(mac.clone(), now);
-                    combined.push(mac.clone());
-                    newly_leaving.push(mac.clone());
-                }
-            }
-        });
-        if !newly_leaving.is_empty() {
-            set_timeout(
-                move || {
-                    let now = js_sys::Date::now();
-                    let mut remove = false;
-                    leaving.update(|l| {
-                        let before = l.len();
-                        l.retain(|_, ts| now - *ts < 220.0);
-                        remove = l.len() != before;
-                    });
-                    if remove {
-                        pending_before.set_value(Some(flip.measure()));
-                        busiest.update(|b| {
-                            let l = leaving.get_untracked();
-                            last_next.with_value(|n| b.retain(|mac| n.contains(mac) || l.contains_key(mac)));
-                        });
-                    }
-                },
-                std::time::Duration::from_millis(240),
-            );
-        }
-        if busiest.get_untracked() != combined {
-            pending_before.set_value(Some(flip.measure()));
-            busiest.set(combined);
-        }
+        listed.show(next);
     });
 
+    let busiest = listed.rows();
     let top = Memo::new(move |_| {
         busiest.with(|list| {
             list.iter()
@@ -830,7 +764,7 @@ fn Talkers() -> impl IntoView {
                 .fold(1000.0_f64, f64::max)
         })
     });
-    let out = view! {
+    view! {
         <section class="panel grow3 enter" style="--i:4" aria-label="Using the most right now">
             <div class="panel-head">
                 <h2>"Using the most right now"</h2>
@@ -860,15 +794,9 @@ fn Talkers() -> impl IntoView {
                         });
                         let icon = Signal::derive(move || device.with(|d| icon_for(d.as_ref().map_or("", |d| &d.kind))));
                         let mac_leave = mac.clone();
-                        let is_leaving = move || leaving.with(|l| l.contains_key(&mac_leave));
-                        let first_appear = appeared.with_value(|a| !a.contains(&mac));
-                        if first_appear {
-                            appeared.update_value(|a| {
-                                a.insert(mac.clone());
-                            });
-                        }
+                        let is_leaving = move || listed.is_leaving(&mac_leave);
                         view! {
-                            <a class="item" data-device=mac.clone() class:no-enter=move || !first_appear class:leaving=is_leaving href=format!("#device/{mac}")>
+                            <a class="item" data-device=mac.clone() class:leaving=is_leaving href=format!("#device/{mac}")>
                                 <Blob index=index lively=true icon=icon />
                                 <span class="grow">
                                     <b>{read(|d| d.name.clone())}</b>
@@ -887,14 +815,7 @@ fn Talkers() -> impl IntoView {
                 "No device is using the internet right now."
             </p>
         </section>
-    };
-    Effect::new(move |_| {
-        busiest.track();
-        if let Some(before) = pending_before.try_update_value(|v| v.take()).flatten() {
-            flip.animate_now(before);
-        }
-    });
-    out
+    }
 }
 
 /// The connections, by the part each plays.

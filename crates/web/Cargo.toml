@@ -26,9 +26,10 @@ weaver-layout = { git = "https://github.com/maxmaster55/weaver-layout", features
 [dependencies.web-sys]
 version = "0.3"
 features = [
-    "CanvasRenderingContext2d", "CssStyleDeclaration", "Document", "DomRect", "Element",
+    "Animation", "CanvasRenderingContext2d", "CssStyleDeclaration", "Document", "DomRect", "Element",
     "Event", "EventTarget", "HtmlCanvasElement", "HtmlDialogElement", "HtmlElement",
     "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "ImageData",
-    "KeyboardEvent", "Location", "MediaQueryList", "MessageEvent", "Request", "RequestInit",
-    "Response", "Storage", "WebSocket", "Window",
+    "KeyboardEvent", "Location", "MediaQueryList", "MessageEvent", "MutationObserver",
+    "MutationObserverInit", "MutationRecord", "Node", "NodeList", "Request", "RequestInit",
+    "ResizeObserver", "Response", "Storage", "WebSocket", "Window",
 ]

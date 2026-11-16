@@ -37,6 +37,25 @@ PROBE = r"""
 <script>
 (() => {
   const MODE = "__MODE__";
+  // Keep the real session/protocol, but control snapshot timing for motion checks.
+  const feed = { snapshot: null, frozen: false, send: null };
+  if (MODE === "motion") {
+    const handler = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
+    Object.defineProperty(WebSocket.prototype, "onmessage", {
+      get: handler.get,
+      set(callback) {
+        feed.send = (snapshot) => callback(new MessageEvent("message", { data: JSON.stringify(snapshot) }));
+        handler.set.call(this, (event) => {
+          const message = JSON.parse(event.data);
+          if (message.type === "snapshot") {
+            if (feed.frozen) return;
+            feed.snapshot = message;
+          }
+          callback(event);
+        });
+      }
+    });
+  }
   const send = (kind, body) => fetch("http://127.0.0.1:__REPORT__/" + kind, { method: "POST", mode: "no-cors", body: JSON.stringify(body) });
   const rep = (name, ok, detail = "") => send("report", { name, ok: !!ok, detail: ok ? "" : String(detail) });
   const errors = [];
@@ -78,6 +97,130 @@ PROBE = r"""
 
   const main = async () => {
     const start = __START__;
+    if (MODE === "motion") {
+      await login();
+      await until(() => feed.snapshot);
+      feed.frozen = true;
+      const snapshot = structuredClone(feed.snapshot);
+      // Five devices in use, and one more that joins later.
+      snapshot.devices = snapshot.devices.slice(0, 6).map(device => ({ ...device, online: true, down: 0, up: 0 }));
+      const busy = snapshot.devices.slice(0, 5), spare = snapshot.devices[5];
+      const rank = () => busy.forEach((device, i) => device.down = (5 - i) * 100000);
+      const inject = () => feed.send(snapshot);
+      const rows = () => $$("#talkers > [data-device]");
+      const rowOf = (device) => $(`#talkers > [data-device="${device.mac}"]`);
+      const top = (el) => el.getBoundingClientRect().top;
+      const rising = (el) => el.getAnimations().some(a => a.animationName === "rise");
+      // Whether a sampled position lies properly between two others.
+      const between = (y, from, to) => Math.abs(y - from) > 5 && Math.abs(y - to) > 5 && (y - from) * (y - to) < 0;
+      const positions = () => Object.fromEntries(rows().map(el => [el.dataset.device, top(el)]));
+      await rep("the demo knows enough devices for the motion checks", !!spare, snapshot.devices.length);
+      rank();
+      inject();
+      await wait(1500);
+      const original = new Map(rows().map(el => [el.dataset.device, el]));
+      const first = busy[0].mac;
+      const before = positions();
+      busy.reverse();
+      rank();
+      inject();
+      const frames = await sample(700, positions);
+      const after = positions();
+      await rep("ranking changes preserve every row DOM node", rows().length === 5 && rows().every(el => original.get(el.dataset.device) === el));
+      await rep("ranking actually changes", Math.abs(after[first] - before[first]) > 100, JSON.stringify({before, after}));
+      const path = frames.map(frame => frame[first]);
+      await rep("ranked rows travel through intermediate positions", path.some(y => between(y, before[first], after[first])), JSON.stringify(path));
+      await rep("ranked rows start from where they were", Math.abs(path[0] - before[first]) < 40, JSON.stringify(path.slice(0, 3)));
+      await rep("reordering does not replay entrance animation", !rows().some(rising));
+      // Interrupt several running springs: old callbacks must not accumulate
+      // or advance a later transition multiple times per frame.
+      for (let round = 0; round < 4; round++) {
+        busy.reverse();
+        rank();
+        inject();
+        await wait(90);
+      }
+      await wait(900);
+      await rep("interrupted reorders retain rows and settle in rank order",
+        rows().every((el, i) => original.get(el.dataset.device) === el && el.dataset.device === busy[i].mac && !el.style.translate));
+      busy.forEach(device => device.down = 0);
+      inject();
+      const changing = await sample(700, () => original.get(first).querySelector(".rate").textContent);
+      await rep("rate changes interpolate", new Set(changing).size > 3, JSON.stringify(changing));
+      await rep("idle devices linger", rows().length === 5);
+
+      // A device joining a full list animates in and pushes the rest down;
+      // the one it replaces fades out rather than vanishing.
+      const pushed = rows()[0], pushedFrom = top(pushed), replaced = rows()[4];
+      spare.down = 900000;
+      inject();
+      const joining = await sample(600, () => ({
+        y: top(pushed),
+        joined: !!rowOf(spare) && rising(rowOf(spare)),
+        others: rows().some(el => el !== rowOf(spare) && rising(el)),
+        fade: replaced.isConnected ? +getComputedStyle(replaced).opacity : -1,
+      }));
+      await rep("a device joining the list animates in", rows()[0] === rowOf(spare) && joining.some(f => f.joined));
+      await rep("only the joining row plays the entrance", !joining.some(f => f.others));
+      await rep("rows under a joining device glide down", top(pushed) - pushedFrom > 50 && joining.some(f => between(f.y, pushedFrom, top(pushed))), JSON.stringify(joining.map(f => f.y)));
+      await rep("a device replaced in the list fades out", joining.some(f => f.fade > 0.02 && f.fade < 0.98) && !replaced.isConnected && rows().length === 5, JSON.stringify(joining.map(f => f.fade)));
+
+      // A device that goes away fades where it is; then the rest close up.
+      const gone = rows()[1], goneTop = top(gone), under = rows()[2], underTop = top(under);
+      snapshot.devices.find(device => device.mac === gone.dataset.device).online = false;
+      inject();
+      const exit = await sample(180, () => ({ fade: +getComputedStyle(gone).opacity, y: top(gone), leaving: gone.classList.contains("leaving"), under: top(under) }));
+      await rep("a device that goes away fades out where it was",
+        exit.some(f => f.leaving) && exit.some(f => f.fade > 0.02 && f.fade < 0.98) && exit.every(f => Math.abs(f.y - goneTop) < 12 && Math.abs(f.under - underTop) < 1), JSON.stringify(exit));
+      const closing = await sample(700, () => top(under));
+      await rep("it is removed once it has faded", !gone.isConnected);
+      await rep("the rows under it then close up smoothly", Math.abs(top(under) - goneTop) < 2 && closing.some(y => between(y, underTop, goneTop)), JSON.stringify(closing));
+
+      // Widgets: a moved widget slides to its new place and stays visible.
+      $$("button").find(button => /^Widgets \(/.test(button.textContent.trim())).click();
+      await wait(900);
+      const slots = () => $$("#widgets-grid > [data-widget]");
+      const order = () => slots().map(el => el.dataset.widget).join(" ");
+      const at = (el) => { const box = el.getBoundingClientRect(); return box.left + box.top; };
+      const visible = (slot) => +getComputedStyle($(".panel", slot) || slot).opacity;
+      const [later, earlier] = [slots()[1], slots()[2]], laterFrom = at(later);
+      $$("button", later).find(button => button.textContent.includes("Move →")).click();
+      const sliding = await sample(700, () => ({ at: at(later), visible: Math.min(visible(later), visible(earlier)) }));
+      await rep("moving a widget swaps it with the next one", slots()[1] === earlier && slots()[2] === later, order());
+      await rep("a moved widget slides to its new place", sliding.some(f => between(f.at, laterFrom, at(later))), JSON.stringify(sliding.map(f => f.at)));
+      await rep("moved widgets do not fade back in", sliding.every(f => f.visible > 0.99), JSON.stringify(sliding.map(f => f.visible)));
+      // Dragging: holding a widget over the far half of another takes its place.
+      const drag = (type, el, x = 0, y = 0) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      const [held, over] = [slots()[1], slots()[2]], box = over.getBoundingClientRect();
+      drag("dragstart", held);
+      drag("dragover", over, box.left + box.width * 0.75, box.top + box.height / 2);
+      await wait(700);
+      drag("drop", over);
+      await rep("dragging a widget over another takes its place", slots()[1] === over && slots()[2] === held, order());
+
+      // Leave the page while a row is still fading out.
+      snapshot.devices.find(device => device.mac === rows()[1].dataset.device).online = false;
+      inject();
+      await wait(60);
+      await go("devices");
+      await wait(300);
+      const listed = () => $$("#dev-list > [data-device]");
+      const kept = new Map(listed().map(el => [el.dataset.device, el]));
+      const mover = snapshot.devices.splice(3, 1)[0];
+      snapshot.devices.unshift(mover);
+      const moverRow = kept.get(mover.mac), moverFrom = top(moverRow);
+      inject();
+      const moving = await sample(600, () => ({ y: top(moverRow), rising: listed().some(rising) }));
+      await rep("device list rows keep their DOM node when the order changes", listed()[0] === moverRow && listed().every(el => kept.get(el.dataset.device) === el));
+      await rep("device list rows travel to their new place", moving.some(f => between(f.y, moverFrom, top(moverRow))), JSON.stringify(moving.map(f => f.y)));
+      await rep("device list rows do not replay their entrance when moved", !moving.some(f => f.rising));
+      await go("overview");
+      inject();
+      await wait(400);
+      await rep("navigation disposes animation callbacks", errors.length === 0, errors.join("; "));
+      await send("done", {});
+      return;
+    }
     if (MODE !== "tour") {
       // One page, for its screenshot.
       if (!start) { await send("done", {}); return; }
@@ -153,7 +296,7 @@ PROBE = r"""
     $('[data-act="review"]').click();
     await wait(300);
     await rep("review lists the change in words", $("#sheet").open && /lgwebostv: internet blocked/.test($("#sheet-body").textContent), $("#sheet-body").textContent);
-    $('#sheet button[value="cancel"]').click();
+    $("#sheet-cancel").click();
     await wait(200);
     $('[data-act="apply"]').click();
     const counting = await until(() => /Keep these settings\? Going back in \d+ s/.test(barText()));
@@ -361,6 +504,7 @@ def main():
     threading.Thread(target=reports.serve_forever, daemon=True).start()
 
     plan = [
+        ("motion", (1360, 1500)),
         ("tour", (1360, 1240)),
         ("overview", (1360, 1500)),
         ("night-overview", (1360, 1500)),

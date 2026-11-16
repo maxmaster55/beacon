@@ -185,6 +185,7 @@ pub fn SheetHost(sheet: Sheet) -> impl IntoView {
                     <button
                         class="more"
                         type="button"
+                        id="sheet-cancel"
                         on:click=move |_| sheet.close()
                         hidden=move || sheet.spec.with(|s| !s.as_ref().is_some_and(|s| s.cancel))
                     >
