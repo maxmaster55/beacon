@@ -7,7 +7,7 @@ use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LA
 use beacon_proto::{Level, Range};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use weaver_layout::{AnimatedLayout, DragReorder, Rect};
+use weaver_layout::DragReorder;
 
 use crate::fmt;
 use crate::mascot::{self, LiveMascot};
@@ -71,39 +71,6 @@ fn save_widgets(list: &[String]) {
     }
 }
 
-const TRANSLATE_EPSILON: f64 = 0.4;
-
-fn measure_widgets(layout: &AnimatedLayout<String>) -> HashMap<String, Rect> {
-    let mut map = HashMap::new();
-    let Some(grid) = document().get_element_by_id("widgets-grid") else { return map };
-    let children = grid.children();
-    for i in 0..children.length() {
-        let Some(el) = children.item(i) else { continue };
-        let Some(id) = el.get_attribute("data-widget") else { continue };
-        let r = el.get_bounding_client_rect();
-        let raw = Rect::new(r.left(), r.top(), r.width(), r.height());
-        map.insert(id.clone(), layout.strip_offset(&id, raw, TRANSLATE_EPSILON));
-    }
-    map
-}
-
-fn apply_transforms(layout: &AnimatedLayout<String>) {
-    let Some(grid) = document().get_element_by_id("widgets-grid") else { return };
-    let children = grid.children();
-    for i in 0..children.length() {
-        let Some(el) = children.item(i) else { continue };
-        let Some(key) = el.get_attribute("data-widget") else { continue };
-        let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>() else { continue };
-        if let Some((dx, dy)) = layout.translation(&key, TRANSLATE_EPSILON) {
-            let _ = html_el
-                .style()
-                .set_property("translate", &format!("{dx:.1}px {dy:.1}px"));
-        } else {
-            let _ = html_el.style().remove_property("translate");
-        }
-    }
-}
-
 fn full_width_widget(id: &str) -> bool {
     matches!(id, "figures" | "history" | "activity")
 }
@@ -119,46 +86,12 @@ fn widget_label(id: &str) -> &'static str {
 pub fn Overview() -> impl IntoView {
     let active = RwSignal::new(load_widgets());
     let customizing = RwSignal::new(false);
-    let anim = StoredValue::new(AnimatedLayout::<String>::expressive());
+    let flip = motion::FlipGroup::new("widgets-grid", "data-widget");
     let reorder = StoredValue::new(DragReorder::<String>::new());
-    let ticker = StoredValue::new(None::<u32>);
-    on_cleanup(move || {
-        if let Some(id) = ticker.get_value() {
-            motion::remove_ticker(id);
-        }
-    });
-
-    let run_flip = move |before: HashMap<String, Rect>| {
-        wasm_bindgen_futures::spawn_local(async move {
-            let after = anim.with_value(measure_widgets);
-            if after.is_empty() {
-                return;
-            }
-            anim.update_value(|layout| {
-                layout.set_reduced_motion(motion::reduced_motion());
-                layout.transition(&before, after);
-                apply_transforms(layout);
-            });
-            if ticker.get_value().is_none() {
-                let id = motion::add_ticker(move |dt| {
-                    let mut moving = false;
-                    anim.update_value(|layout| {
-                        moving = layout.advance(dt);
-                        apply_transforms(layout);
-                    });
-                    if !moving {
-                        ticker.set_value(None);
-                    }
-                    moving
-                });
-                ticker.set_value(Some(id));
-            }
-        });
-    };
 
     let has = move |id: &'static str| active.with(|list| list.iter().any(|w| w == id));
     let toggle = move |id: &'static str| {
-        let before = anim.with_value(measure_widgets);
+        let before = flip.measure();
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| w == id) {
                 list.remove(pos);
@@ -167,11 +100,11 @@ pub fn Overview() -> impl IntoView {
             }
             save_widgets(list);
         });
-        run_flip(before);
+        flip.animate_from(before);
     };
     let dragging = RwSignal::new(None::<String>);
     let shift = move |id: String, dir: isize| {
-        let before = anim.with_value(measure_widgets);
+        let before = flip.measure();
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| *w == id) {
                 let next = (pos as isize + dir).clamp(0, list.len().saturating_sub(1) as isize) as usize;
@@ -182,7 +115,7 @@ pub fn Overview() -> impl IntoView {
                 }
             }
         });
-        run_flip(before);
+        flip.animate_from(before);
     };
 
     view! {
@@ -201,11 +134,11 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
-                                    let before = anim.with_value(measure_widgets);
+                                    let before = flip.measure();
                                     let all: Vec<String> = ALL_WIDGETS.iter().map(|(k, _)| (*k).to_owned()).collect();
                                     save_widgets(&all);
                                     active.set(all);
-                                    run_flip(before);
+                                    flip.animate_from(before);
                                 }
                             >
                                 "Show all"
@@ -214,11 +147,11 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
-                                    let before = anim.with_value(measure_widgets);
+                                    let before = flip.measure();
                                     let def: Vec<String> = DEFAULT_WIDGETS.iter().map(|k| (*k).to_owned()).collect();
                                     save_widgets(&def);
                                     active.set(def);
-                                    run_flip(before);
+                                    flip.animate_from(before);
                                 }
                             >
                                 "Reset default"
@@ -305,7 +238,7 @@ pub fn Overview() -> impl IntoView {
                                     if !reorder.with_value(|r| r.can_consider(&id_over, now)) {
                                         return;
                                     }
-                                    let before = anim.with_value(measure_widgets);
+                                    let before = flip.measure();
                                     let px = f64::from(ev.client_x());
                                     let py = f64::from(ev.client_y());
                                     let mut changed = false;
@@ -318,7 +251,7 @@ pub fn Overview() -> impl IntoView {
                                         });
                                     });
                                     if changed {
-                                        run_flip(before);
+                                        flip.animate_from(before);
                                     }
                                 }
                                 on:drop=move |ev| {
@@ -363,12 +296,12 @@ pub fn Overview() -> impl IntoView {
                                                 on:click={
                                                     let id_hide = id_hide.clone();
                                                     move |_| {
-                                                        let before = anim.with_value(measure_widgets);
+                                                        let before = flip.measure();
                                                         active.update(|list| {
                                                             list.retain(|w| *w != id_hide);
                                                             save_widgets(list);
                                                         });
-                                                        run_flip(before);
+                                                        flip.animate_from(before);
                                                     }
                                                 }
                                             >
@@ -790,6 +723,7 @@ fn Alert(key: String) -> impl IntoView {
 #[component]
 fn Talkers() -> impl IntoView {
     let store = store();
+    let flip = motion::FlipGroup::new("talkers", "data-device");
     let seen_at = StoredValue::new(HashMap::<String, f64>::new());
     let appeared = StoredValue::new(HashSet::<String>::new());
     let last_next = StoredValue::new(Vec::<String>::new());
@@ -873,17 +807,21 @@ fn Talkers() -> impl IntoView {
                         remove = l.len() != before;
                     });
                     if remove {
+                        let before = flip.measure();
                         busiest.update(|b| {
                             let l = leaving.get_untracked();
                             last_next.with_value(|n| b.retain(|mac| n.contains(mac) || l.contains_key(mac)));
                         });
+                        flip.animate_from(before);
                     }
                 },
                 std::time::Duration::from_millis(240),
             );
         }
         if busiest.get_untracked() != combined {
+            let before = flip.measure();
             busiest.set(combined);
+            flip.animate_from(before);
         }
     });
 
@@ -932,7 +870,7 @@ fn Talkers() -> impl IntoView {
                             });
                         }
                         view! {
-                            <a class="item" class:no-enter=move || !first_appear class:leaving=is_leaving href=format!("#device/{mac}")>
+                            <a class="item" data-device=mac.clone() class:no-enter=move || !first_appear class:leaving=is_leaving href=format!("#device/{mac}")>
                                 <Blob index=index lively=true icon=icon />
                                 <span class="grow">
                                     <b>{read(|d| d.name.clone())}</b>

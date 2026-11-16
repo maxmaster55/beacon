@@ -7,11 +7,13 @@
 //! as the live mascot and the history chart.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use weave_web::Motion;
+use weaver_layout::{AnimatedLayout, Rect};
 
 struct Track {
     value: RwSignal<f64>,
@@ -278,4 +280,103 @@ fn release(id: u32) {
             anim.delayed.retain(|d| d.id != id);
         }
     });
+}
+
+/// FLIP position animator for keyed children in a container (RecyclerView-style).
+#[derive(Copy, Clone)]
+pub struct FlipGroup {
+    container_id: &'static str,
+    attr: &'static str,
+    layout: StoredValue<AnimatedLayout<String>>,
+    ticker: StoredValue<Option<u32>>,
+}
+
+impl FlipGroup {
+    const EPSILON: f64 = 0.5;
+
+    /// Creates a FLIP animator tracking direct children of `container_id` keyed by `attr`.
+    pub fn new(container_id: &'static str, attr: &'static str) -> Self {
+        let ticker = StoredValue::new(None::<u32>);
+        on_cleanup(move || {
+            if let Some(id) = ticker.get_value() {
+                remove_ticker(id);
+            }
+        });
+        Self {
+            container_id,
+            attr,
+            layout: StoredValue::new(AnimatedLayout::<String>::expressive()),
+            ticker,
+        }
+    }
+
+    /// Snapshots current child positions (with active FLIP offsets stripped).
+    pub fn measure(&self) -> HashMap<String, Rect> {
+        self.layout.with_value(|layout| self.measure_with(layout))
+    }
+
+    fn measure_with(&self, layout: &AnimatedLayout<String>) -> HashMap<String, Rect> {
+        let mut map = HashMap::new();
+        let Some(container) = document().get_element_by_id(self.container_id) else {
+            return map;
+        };
+        let children = container.children();
+        for i in 0..children.length() {
+            let Some(el) = children.item(i) else { continue };
+            let Some(id) = el.get_attribute(self.attr) else { continue };
+            let r = el.get_bounding_client_rect();
+            let raw = Rect::new(r.left(), r.top(), r.width(), r.height());
+            map.insert(id.clone(), layout.strip_offset(&id, raw, Self::EPSILON));
+        }
+        map
+    }
+
+    fn apply_with(&self, layout: &AnimatedLayout<String>) {
+        let Some(container) = document().get_element_by_id(self.container_id) else {
+            return;
+        };
+        let children = container.children();
+        for i in 0..children.length() {
+            let Some(el) = children.item(i) else { continue };
+            let Some(key) = el.get_attribute(self.attr) else { continue };
+            let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>() else { continue };
+            if let Some((dx, dy)) = layout.translation(&key, Self::EPSILON) {
+                let _ = html_el
+                    .style()
+                    .set_property("translate", &format!("{dx:.1}px {dy:.1}px"));
+            } else {
+                let _ = html_el.style().remove_property("translate");
+            }
+        }
+    }
+
+    /// Runs a spring FLIP transition from `before` rects to the post-update DOM positions.
+    pub fn animate_from(&self, before: HashMap<String, Rect>) {
+        let this = *self;
+        wasm_bindgen_futures::spawn_local(async move {
+            let after = this.layout.with_value(|layout| this.measure_with(layout));
+            if after.is_empty() {
+                return;
+            }
+            this.layout.update_value(|layout| {
+                layout.set_reduced_motion(reduced_motion());
+                layout.transition(&before, after);
+                this.apply_with(layout);
+            });
+            if this.ticker.get_value().is_none() {
+                let id = add_ticker(move |dt| {
+                    let mut moving = false;
+                    this.layout.update_value(|layout| {
+                        moving = layout.advance(dt);
+                        this.apply_with(layout);
+                    });
+                    if !moving {
+                        this.ticker.set_value(None);
+                    }
+                    moving
+                });
+                this.ticker.set_value(Some(id));
+            }
+        });
+    }
 }
