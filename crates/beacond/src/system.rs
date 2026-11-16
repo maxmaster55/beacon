@@ -286,8 +286,19 @@ impl Real {
 
         // Devices: everything the kernel has heard from on the home side,
         // named from the leases, with Wi-Fi details from the access point.
-        let leases = std::fs::read_to_string(self.run.join("leases")).unwrap_or_default();
-        let leases = observe::parse_leases(&leases);
+        // Before Beacon takes ownership, dnsmasq may still use the system
+        // lease file. Keep those real hostnames rather than guessing names
+        // from MAC vendors. Beacon's own, current leases take precedence.
+        let mut leases = Vec::new();
+        for path in [
+            PathBuf::from("/var/lib/misc/dnsmasq.leases"),
+            PathBuf::from("/var/lib/dnsmasq/dnsmasq.leases"),
+            self.run.join("leases"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                leases.extend(observe::parse_leases(&text));
+            }
+        }
         let mut stations = HashMap::new();
         if config.wifi.enabled {
             for card in [config.wifi.iface.as_str(), render::GUEST_AP] {
@@ -364,7 +375,12 @@ impl Real {
                 ip: ip.clone(),
                 ..Host::default()
             });
-            host.hostname = name;
+            if !host.online {
+                host.ip = ip;
+            }
+            if !name.is_empty() {
+                host.hostname = name;
+            }
         }
         // Speaking to each known address keeps the kernel's view fresh, so a
         // device that has left is noticed. Port 9 discards what it gets.

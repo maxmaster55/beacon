@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, Timelike};
 use beacon_proto::net::{
     Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
     GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
 };
 use beacon_proto::{Alert, Level};
+use chrono::{Datelike, Local, Timelike};
 
 use crate::db::Store;
 use crate::observe::Observed;

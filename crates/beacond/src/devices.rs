@@ -153,8 +153,8 @@ impl Known {
             stored.name.clone()
         } else if !stored.hostname.is_empty() {
             stored.hostname.clone()
-        } else if !self.vendor.is_empty() && self.vendor != "Private address" {
-            format!("{} device", self.vendor)
+        } else if !stored.ip.is_empty() {
+            stored.ip.clone()
         } else {
             "Unnamed device".into()
         };
@@ -468,13 +468,27 @@ mod tests {
     fn names_fall_back_sensibly() {
         let stored = Stored {
             mac: "00:1b:a9:44:07:30".into(),
+            ip: "10.10.10.50".into(),
             ..Stored::default()
         };
         let vendors = Vendors::parse("00-1B-A9   (hex)\t\tBrother Industries\n");
         let registry = Registry::new(vec![stored], vendors);
         let device = &registry.list()[0];
-        assert_eq!(device.name, "Brother Industries device");
+        assert_eq!(device.name, "10.10.10.50");
         assert_eq!(device.kind, "printer");
         assert_eq!(registry.name_of("unknown"), "unknown");
+    }
+
+    #[test]
+    fn learned_hostnames_replace_fallbacks_but_never_manual_names() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(TV, "", 0)], 100, 2.0, 1, true);
+        assert_eq!(registry.list()[0].name, "192.168.1.42");
+        registry.update(&[host(TV, "living-room-tv", 0)], 102, 2.0, 1, true);
+        assert_eq!(registry.list()[0].name, "living-room-tv");
+        registry.edit(TV, |d| d.name = "My TV".into()).unwrap();
+        registry.update(&[host(TV, "new-hostname", 0)], 104, 2.0, 1, true);
+        assert_eq!(registry.list()[0].name, "My TV");
+        assert_eq!(registry.list()[0].hostname, "new-hostname");
     }
 }

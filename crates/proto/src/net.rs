@@ -43,6 +43,8 @@ pub enum WanMode {
     Dhcp,
     Static,
     Pppoe,
+    /// Modem and home devices share one subnet; this box remains their gateway.
+    Shared,
 }
 
 /// The connection to the provider.

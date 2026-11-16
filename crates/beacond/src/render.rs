@@ -47,10 +47,10 @@ pub fn active(config: &Config) -> bool {
 
 /// The interface internet traffic leaves through.
 pub fn wan_dev(config: &Config) -> &str {
-    if config.wan.mode == WanMode::Pppoe {
-        PPP_IFACE
-    } else {
-        &config.wan.iface
+    match config.wan.mode {
+        WanMode::Pppoe => PPP_IFACE,
+        WanMode::Shared => LAN_BRIDGE,
+        _ => &config.wan.iface,
     }
 }
 
@@ -201,7 +201,13 @@ pub fn nftables(config: &Config) -> String {
         writeln!(out, "\t\tiifname \"{GUEST_BRIDGE}\" udp dport 67 accept").unwrap();
         writeln!(out, "\t\tiifname \"{GUEST_BRIDGE}\" drop").unwrap();
     }
-    writeln!(out, "\t\tiifname \"{wan}\" jump from_internet\n\t}}\n").unwrap();
+    // In a shared subnet this interface is the home network too. The modem
+    // is the public boundary; treating the bridge as hostile would drop DHCP,
+    // DNS and management from every home device.
+    if config.wan.mode != WanMode::Shared {
+        writeln!(out, "\t\tiifname \"{wan}\" jump from_internet").unwrap();
+    }
+    out.push_str("\t}\n\n");
 
     out.push_str("\tchain from_internet {\n");
     if config.wan.ping {
@@ -362,6 +368,9 @@ pub fn networkd(config: &Config) -> Vec<(String, String)> {
         }
         // pppd brings up ppp0 on top; the port itself carries no address.
         WanMode::Pppoe => unit.push_str("LinkLocalAddressing=no\n"),
+        WanMode::Shared => {
+            writeln!(unit, "Bridge={LAN_BRIDGE}\nLinkLocalAddressing=no").unwrap();
+        }
     }
     if wan.mode != WanMode::Pppoe {
         writeln!(unit, "IPv6AcceptRA={}", if wan.ipv6 { "yes" } else { "no" }).unwrap();
@@ -387,7 +396,12 @@ pub fn networkd(config: &Config) -> Vec<(String, String)> {
         "{HEADER}[Match]\nName={LAN_BRIDGE}\n\n[Network]\nAddress={}/{}\nConfigureWithoutCarrier=yes\n",
         config.lan.address, config.lan.prefix
     );
-    if wan.ipv6 && wan.mode != WanMode::Pppoe {
+    if wan.mode == WanMode::Shared {
+        writeln!(unit, "Gateway={}\nIPv6AcceptRA=no", wan.gateway).unwrap();
+        for server in &config.dns.upstream {
+            writeln!(unit, "DNS={server}").unwrap();
+        }
+    } else if wan.ipv6 && wan.mode != WanMode::Pppoe {
         // Share the provider's IPv6 prefix with the house.
         unit.push_str("IPv6SendRA=yes\nDHCPPrefixDelegation=yes\n");
     }
@@ -935,5 +949,29 @@ mod tests {
         let text = docker(&full());
         assert!(text.contains("flush chain ip filter BEACON"));
         assert!(text.contains("iifname { \"br-lan\", \"br-guest\", \"wg0\" } accept"));
+    }
+
+    #[test]
+    fn shared_subnet_joins_both_ports_without_dhcp_on_the_modem_link() {
+        let mut config = router();
+        config.wan.mode = WanMode::Shared;
+        config.wan.ipv6 = false;
+        config.wan.gateway = "10.10.10.1".into();
+        config.lan.address = "10.10.10.254".into();
+        config.dhcp.start = "10.10.10.50".into();
+        config.dhcp.end = "10.10.10.240".into();
+        let files = networkd(&config);
+        let text = |name: &str| &files.iter().find(|(n, _)| n == name).unwrap().1;
+        assert!(text("10-beacon-wan.network").contains("Bridge=br-lan"));
+        assert!(!text("10-beacon-wan.network").contains("DHCP="));
+        let lan = text("10-beacon-lan.network");
+        assert!(lan.contains("Address=10.10.10.254/24"));
+        assert!(lan.contains("Gateway=10.10.10.1"));
+        let dns = dnsmasq(&config, Path::new("/r"));
+        assert!(dns.contains("dhcp-range=set:home,10.10.10.50,10.10.10.240"));
+        assert!(dns.contains("option:router,10.10.10.254"));
+        let nft = nftables(&config);
+        assert!(!nft.contains("iifname \"br-lan\" jump from_internet"));
+        assert!(nft.contains("oifname \"br-lan\" masquerade"));
     }
 }

@@ -207,7 +207,7 @@ pub fn check(mut config: Config) -> Result<Config, String> {
             .ok_or("Internet: the hardware address must look like d4:5d:64:1a:90:02.")?;
     }
     match wan.mode {
-        WanMode::Dhcp => {}
+        WanMode::Dhcp | WanMode::Shared => {}
         WanMode::Static => {
             let net = Net::parse(wan.address.trim())
                 .ok_or("Internet: a fixed address needs its size too, like 203.0.113.7/24.")?;
@@ -240,6 +240,23 @@ pub fn check(mut config: Config) -> Result<Config, String> {
     let lan = lan_net(&config);
     if lan_addr == lan.base() {
         return Err("Home network: the router cannot take the network's first address.".into());
+    }
+    if config.wan.mode == WanMode::Shared {
+        let gateway = ipv4(config.wan.gateway.trim(), "Modem address")?;
+        if !lan.contains(gateway)
+            || gateway == lan.addr
+            || gateway == lan.base()
+            || u32::from(gateway) == (u32::from(lan.base()) | !u32::from(lan.mask()))
+        {
+            return Err(
+                "Shared subnet: the modem needs its own usable address inside the home network."
+                    .into(),
+            );
+        }
+        config.wan.gateway = gateway.to_string();
+        if config.wan.ipv6 {
+            return Err("Shared subnet uses IPv4. Turn IPv6 off for this connection type.".into());
+        }
     }
     config.lan.domain = config
         .lan
@@ -284,6 +301,12 @@ pub fn check(mut config: Config) -> Result<Config, String> {
         }
         if (u32::from(start)..=u32::from(end)).contains(&u32::from(lan_addr)) {
             return Err("The addresses to hand out include the router's own.".into());
+        }
+        if config.wan.mode == WanMode::Shared {
+            let gateway = ipv4(&config.wan.gateway, "Modem address")?;
+            if (u32::from(start)..=u32::from(end)).contains(&u32::from(gateway)) {
+                return Err("The addresses to hand out include the modem's own.".into());
+            }
         }
         if !(1..=24 * 30).contains(&config.dhcp.lease_hours) {
             return Err("Addresses can be kept for 1 hour to 30 days.".into());
@@ -685,6 +708,7 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
             WanMode::Dhcp => "automatic",
             WanMode::Static => "fixed address",
             WanMode::Pppoe => "PPPoE",
+            WanMode::Shared => "shared subnet with the modem",
         };
         d.0.push(format!(
             "Internet connection: {} to {}",
@@ -1039,5 +1063,23 @@ mod tests {
         assert_eq!(clock_minutes("23:05"), Some(23 * 60 + 5));
         assert_eq!(clock_minutes("24:00"), None);
         assert_eq!(clock_minutes("7:00"), None);
+    }
+
+    #[test]
+    fn shared_subnet_keeps_the_modem_out_of_the_pool_and_on_the_same_network() {
+        let mut config = sample();
+        config.wan.mode = WanMode::Shared;
+        config.wan.ipv6 = false;
+        config.wan.gateway = "10.10.10.1".into();
+        config.lan.address = "10.10.10.254".into();
+        config.dhcp.start = "10.10.10.50".into();
+        config.dhcp.end = "10.10.10.240".into();
+        check(config.clone()).unwrap();
+        config.wan.gateway = "192.168.1.1".into();
+        assert!(check(config.clone()).unwrap_err().contains("inside"));
+        config.wan.gateway = "10.10.10.254".into();
+        assert!(check(config.clone()).is_err());
+        config.wan.gateway = "10.10.10.100".into();
+        assert!(check(config).unwrap_err().contains("modem's own"));
     }
 }

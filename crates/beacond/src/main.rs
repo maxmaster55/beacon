@@ -6,6 +6,7 @@
 //! with a countdown that undoes them unless they are kept.
 
 mod blocklist;
+mod config_file;
 mod db;
 mod demo;
 mod devices;
@@ -61,6 +62,8 @@ pub struct Shared {
     pub lists_changed: tokio::sync::Notify,
     /// Generated files, leases and the DNS log.
     pub run: PathBuf,
+    /// Optional file kept in sync with confirmed UI/headless settings.
+    pub config_file: Option<PathBuf>,
 }
 
 impl Shared {
@@ -99,6 +102,8 @@ struct Args {
     render: Option<PathBuf>,
     /// Settings to render instead of the saved ones.
     config: Option<PathBuf>,
+    check: bool,
+    export: Option<PathBuf>,
 }
 
 const HELP: &str = "\
@@ -110,7 +115,10 @@ beacond [options]
                  (default /var/lib/beacon as root, else ~/.local/share/beacon)
   --demo         simulate a home network; nothing real is touched
   --render DIR   write the files the saved settings turn into to DIR, and exit
-  --config FILE  with --render: use this settings export instead of the saved ones
+  --config FILE  read settings from a JSON file; changed settings await Keep
+                 or SIGUSR1 for 60 seconds, otherwise they roll back
+  --check-config FILE  validate a JSON settings file without applying it
+  --export-config FILE export the kept settings as private JSON, then exit
 
 Changing the network needs root. Without it, beacond shows the network
 but applies nothing.";
@@ -123,6 +131,8 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         render: None,
         config: None,
+        check: false,
+        export: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -136,6 +146,11 @@ fn parse_args() -> Result<Args, String> {
             "--data" => args.data = Some(value("a folder")?.into()),
             "--render" => args.render = Some(value("a folder")?.into()),
             "--config" => args.config = Some(value("a file")?.into()),
+            "--check-config" => {
+                args.config = Some(value("a file")?.into());
+                args.check = true;
+            }
+            "--export-config" => args.export = Some(value("a file")?.into()),
             "--demo" => args.demo = true,
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -174,6 +189,14 @@ fn render_to(
 async fn main() {
     beacon_kit::init("beacond");
     let args = parse_args().unwrap_or_else(|message| die(message));
+    let file_config = args
+        .config
+        .as_ref()
+        .map(|path| config_file::read(path).unwrap_or_else(|message| die(message)));
+    if args.check {
+        println!("Configuration is valid; no network changes applied.");
+        return;
+    }
     let data = args.data.clone().unwrap_or_else(|| {
         if !args.demo && system::is_root() {
             PathBuf::from("/var/lib/beacon")
@@ -191,6 +214,11 @@ async fn main() {
         Db::open(&data.join("beacon.db"), db::MIGRATIONS).unwrap_or_else(|message| die(message)),
     );
     let stage = stage::Stage::load(&db, args.demo);
+    if let Some(path) = &args.export {
+        config_file::write(path, stage.kept()).unwrap_or_else(|message| die(message));
+        println!("Exported kept settings to {}.", path.display());
+        return;
+    }
 
     if let Some(dir) = &args.render {
         let config = match &args.config {
@@ -265,9 +293,43 @@ async fn main() {
         asleep_sent: Mutex::new(None),
         lists_changed: tokio::sync::Notify::new(),
         run,
+        config_file: args.config.clone(),
     });
 
+    // Register before announcing an apply, so a fast headless confirmation
+    // cannot arrive before SIGUSR1 has a handler.
+    let confirm_signal =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1());
     stage::start(&shared).await;
+    if let Some(config) = file_config {
+        let changed = shared.stage.lock().unwrap().applied != config;
+        if changed {
+            if let Err(message) = stage::set_draft(&shared, config) {
+                die(message);
+            }
+            match stage::apply(&shared).await {
+                Ok(()) => beacon_kit::log!("File settings applied temporarily. Send SIGUSR1 (systemctl reload beacon) or press Keep to confirm."),
+                Err(message) => {
+                    let kept = shared.stage.lock().unwrap().kept().clone();
+                    if let Some(path) = &shared.config_file { let _ = config_file::write(path, &kept); }
+                    beacon_kit::log!("File settings were rejected: {message}");
+                }
+            }
+        }
+    }
+    {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let Ok(mut signal) = confirm_signal else {
+                return;
+            };
+            while signal.recv().await.is_some() {
+                if let Err(message) = stage::keep(&shared).await {
+                    beacon_kit::log!("Headless confirmation: {message}");
+                }
+            }
+        });
+    }
     tokio::spawn(watch::observe_loop(shared.clone()));
     tokio::spawn(watch::latency_loop(shared.clone()));
     tokio::spawn(watch::lists_loop(shared.clone()));

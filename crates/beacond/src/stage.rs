@@ -218,6 +218,12 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
     let lists_changed = {
         let mut stage = shared.stage.lock().unwrap();
+        if stage.pending.is_none() {
+            return Err("There is nothing waiting to be kept.".into());
+        }
+        if let Some(path) = &shared.config_file {
+            crate::config_file::write(path, &stage.applied)?;
+        }
         let pending = stage
             .pending
             .take()
@@ -252,6 +258,9 @@ pub async fn revert(shared: &Arc<Shared>, why: &str) -> Result<(), String> {
         pending.previous
     };
     let result = shared.system.apply(&previous).await;
+    if let Some(path) = &shared.config_file {
+        crate::config_file::write(path, &previous)?;
+    }
     *shared.asleep_sent.lock().unwrap() = None;
     shared.emit(why);
     broadcast(shared);

@@ -42,9 +42,19 @@ code,.mono{font-family:var(--mono);font-size:13px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 
 /* The page's own "loading", until the app takes over. */
-.boot{min-height:100vh;display:flex;flex-direction:column;gap:20px;align-items:center;justify-content:center;padding:24px;text-align:center}
-.boot .logo{animation:breathe 1.6s ease-in-out infinite}
-.boot.failed .logo{animation:none;opacity:.5}
+.boot{min-height:100vh;display:flex;flex-direction:column;gap:22px;align-items:center;justify-content:center;padding:24px;text-align:center}
+.boot-mark{position:relative;width:112px;height:112px;display:grid;place-items:center}
+.boot-ring{position:absolute;inset:8px;border-radius:50%;border:2px solid var(--p, #006879);opacity:0;animation:boot-ring 2.2s cubic-bezier(.16,1,.3,1) infinite}
+.boot-ring.r2{animation-delay:1.1s}
+.boot-svg{position:relative;display:block;filter:drop-shadow(0 8px 18px color-mix(in srgb,var(--p, #006879) 22%,transparent));animation:boot-float 2.4s ease-in-out infinite}
+.boot-eye{transform-origin:50px 50px;animation:boot-eye 3.2s ease-in-out infinite}
+.boot-meta{display:flex;flex-direction:column;align-items:center;gap:10px}
+.boot-title{font-weight:700;font-size:15px;letter-spacing:-.01em;color:var(--ink)}
+.boot-bar{position:relative;width:144px;height:5px;border-radius:999px;background:var(--s2, #d5e4e8);overflow:hidden}
+.boot-bar span{position:absolute;inset:0 auto 0 0;width:45%;border-radius:999px;background:var(--p, #006879);animation:boot-bar 1.35s cubic-bezier(.4,0,.2,1) infinite}
+.boot.failed .boot-ring,.boot.failed .boot-bar,.boot.failed .boot-title{display:none}
+.boot.failed .boot-svg{animation:none;opacity:.45;filter:none}
+.boot.failed .boot-eye{animation:none}
 .boot p{max-width:32em;color:var(--mut);font-weight:500}
 
 /* Entrances: springing up out of a slight blur, one after another. They
@@ -398,11 +408,15 @@ dialog[open]::backdrop{animation:fade .2s ease-out}
 @keyframes shapes{0%{border-radius:50%;transform:rotate(0)}25%{border-radius:28%;transform:rotate(90deg)}50%{border-radius:50% 50% 12% 50%;transform:rotate(180deg)}75%{border-radius:14%;transform:rotate(270deg) scale(.85)}100%{border-radius:50%;transform:rotate(360deg)}}
 @keyframes pop{from{opacity:0;transform:translateY(16px) scale(.97)}to{opacity:1;transform:none}}
 @keyframes fade{from{opacity:0}}
+@keyframes boot-float{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-5px) scale(1.03)}}
+@keyframes boot-ring{0%{transform:scale(.62);opacity:.55}100%{transform:scale(1.22);opacity:0}}
+@keyframes boot-eye{0%,42%,52%,100%{transform:scaleY(1)}47%{transform:scaleY(.15)}}
+@keyframes boot-bar{0%{transform:translateX(-110%)}100%{transform:translateX(240%)}}
 
 @media (prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
   .enter,.alert,.event,.job,dialog[open],dialog[open]::backdrop{animation:none}
-  .ground,.live,.boot .logo{animation:none}
+  .ground,.live,.boot-ring,.boot-svg,.boot-eye,.boot-bar span{animation:none}
   .ground{opacity:.2}
   *{transition:none !important}
 }

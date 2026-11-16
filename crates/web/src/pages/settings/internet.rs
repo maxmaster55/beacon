@@ -37,7 +37,7 @@ pub fn Internet() -> impl IntoView {
             <Choice
                 label="Connection type"
                 bind=bind!(wan.mode)
-                options=&[("dhcp", "Automatic (DHCP)"), ("static", "Fixed address"), ("pppoe", "PPPoE login")]
+                options=&[("dhcp", "Automatic (DHCP)"), ("static", "Fixed address"), ("pppoe", "PPPoE login"), ("shared", "Modem on the same subnet")]
                 ask=ask_connection
             />
             <div class="form wide">
@@ -57,6 +57,10 @@ pub fn Internet() -> impl IntoView {
                     <TextField label="Password" bind=bind!(wan.password) secret=true />
                 </div>
             </Show>
+            <Show when=move || mode.get() == WanMode::Shared>
+                <p>"Both sides share the home address range. Beacon provides DHCP, DNS and the device gateway; the modem keeps its internet connection. Turn off the modem's DHCP server."</p>
+                <TextField label="Modem address" bind=bind!(wan.gateway) placeholder="10.10.10.1" />
+            </Show>
             <div>
                 <Toggle title="IPv6" about="Ask the provider for an IPv6 prefix and share it with the house." bind=bind!(wan.ipv6) />
                 <Toggle
@@ -75,6 +79,25 @@ fn ask_connection(mode: &str) -> bool {
     let store = store();
     let wan = store.draft.with_untracked(|d| d.wan.clone());
     match mode {
+        "shared" => {
+            let gateway = NodeRef::<html::Input>::new();
+            store.sheet.ask(
+                "Modem on the same subnet", "Use it", false,
+                move || view! {
+                    <p>"Give the modem an address in the home network. Beacon will hand out the addresses on both Wi-Fi networks."</p>
+                    <SheetText label="Modem address" id="conn-gateway" node_ref=gateway value=wan.gateway.clone() placeholder="10.10.10.1" required=true />
+                },
+                move || {
+                    let gateway = read(gateway);
+                    store.edit(|draft| {
+                        draft.wan.mode = WanMode::Shared;
+                        draft.wan.gateway = gateway;
+                        draft.wan.ipv6 = false;
+                    });
+                },
+            );
+            true
+        }
         "static" if wan.address.is_empty() || wan.gateway.is_empty() => {
             let (address, gateway) = (NodeRef::<html::Input>::new(), NodeRef::<html::Input>::new());
             store.sheet.ask(
@@ -102,7 +125,8 @@ fn ask_connection(mode: &str) -> bool {
             true
         }
         "pppoe" if wan.username.is_empty() || wan.password.is_empty() => {
-            let (username, password) = (NodeRef::<html::Input>::new(), NodeRef::<html::Input>::new());
+            let (username, password) =
+                (NodeRef::<html::Input>::new(), NodeRef::<html::Input>::new());
             store.sheet.ask(
                 "PPPoE login",
                 "Use it",
