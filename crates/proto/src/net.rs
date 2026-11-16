@@ -385,6 +385,18 @@ pub struct Route {
     pub enabled: bool,
 }
 
+/// How a device is connected or what infrastructure role it plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRole {
+    #[default]
+    Auto,
+    Wired,
+    Wireless,
+    Ap,
+    Modem,
+}
+
 /// What the router does about one device, found by hardware address.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -400,6 +412,8 @@ pub struct DeviceRule {
     pub bed_to: String,
     /// 0 for no limit.
     pub limit_mbit: u32,
+    /// Connection / infrastructure role override (`auto`, `wired`, `wireless`, `ap`, `modem`).
+    pub role: DeviceRole,
 }
 
 impl DeviceRule {
@@ -414,7 +428,11 @@ impl DeviceRule {
 
     /// True when it says nothing, so it need not be kept.
     pub fn is_empty(&self) -> bool {
-        self.fixed_ip.is_empty() && !self.blocked && !self.bedtime && self.limit_mbit == 0
+        self.fixed_ip.is_empty()
+            && !self.blocked
+            && !self.bedtime
+            && self.limit_mbit == 0
+            && self.role == DeviceRole::Auto
     }
 }
 
