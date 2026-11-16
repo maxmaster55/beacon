@@ -351,18 +351,27 @@ impl Real {
                 continue;
             }
             let station = stations.get(&n.mac);
+            let is_infra = n.ip == config.wan.gateway
+                || leases
+                    .iter()
+                    .any(|(m, _, name)| m == &n.mac && name.starts_with("TL-"));
+            let medium = if station.is_some() {
+                wifi
+            } else if config.wan.mode == beacon_proto::net::WanMode::Shared && !config.wifi.enabled {
+                if is_infra {
+                    Medium::Cable
+                } else {
+                    Medium::Wifi2
+                }
+            } else {
+                Medium::Cable
+            };
             hosts.insert(
                 n.mac.clone(),
                 Host {
                     down_total: down.get(&n.ip).copied().unwrap_or(0),
                     up_total: up.get(&n.ip).copied().unwrap_or(0),
-                    medium: if station.is_some() {
-                        wifi
-                    } else if config.wifi.enabled {
-                        Medium::Cable
-                    } else {
-                        Medium::Unknown
-                    },
+                    medium,
                     signal: station.copied().flatten(),
                     online: n.present,
                     mac: n.mac,
