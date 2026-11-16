@@ -323,6 +323,92 @@ pub fn nftables(config: &Config) -> String {
     out
 }
 
+/// Bridge-level L2 MAC NAT for `WanMode::Shared`.
+///
+/// Some USB Ethernet adapters (for example `35b5:3500` Naxiang SZNX `cdc_ether`)
+/// keep a single-MAC hardware RX filter locked onto whichever source MAC last
+/// transmitted a frame and ignore `IFF_PROMISC`. Rewriting every frame leaving
+/// the shared WAN bridge port to `bridge_mac` keeps the hardware filter locked
+/// onto the bridge MAC while translating unicast return traffic back to each
+/// LAN host's real MAC via `@ip_to_mac` / `@ip6_to_mac`.
+pub fn bridge_nat(config: &Config, bridge_mac: &str) -> String {
+    if config.wan.mode != WanMode::Shared || config.wan.iface.is_empty() || bridge_mac.is_empty()
+    {
+        return String::new();
+    }
+    let wan = &config.wan.iface;
+    let lan_addr = &config.lan.address;
+    let mut out = String::new();
+    // Create the table, maps, and base chains if absent, then flush and
+    // repopulate only the chains so learned @ip_to_mac/@ip6_to_mac entries
+    // survive config reloads.
+    writeln!(out, "\ntable bridge {TABLE} {{").unwrap();
+    out.push_str(
+        "\tmap ip_to_mac {\n\t\ttype ipv4_addr : ether_addr\n\t\tsize 4096\n\t\tflags dynamic, timeout\n\t\ttimeout 1h\n\t}\n\n",
+    );
+    out.push_str(
+        "\tmap ip6_to_mac {\n\t\ttype ipv6_addr : ether_addr\n\t\tsize 4096\n\t\tflags dynamic, timeout\n\t\ttimeout 1h\n\t}\n\n",
+    );
+    out.push_str(
+        "\tchain prerouting {\n\t\ttype filter hook prerouting priority dstnat; policy accept;\n\t}\n\n",
+    );
+    out.push_str(
+        "\tchain postrouting {\n\t\ttype filter hook postrouting priority srcnat; policy accept;\n\t}\n}\n\n",
+    );
+    writeln!(
+        out,
+        "flush chain bridge {TABLE} prerouting\nflush chain bridge {TABLE} postrouting\n\ntable bridge {TABLE} {{"
+    )
+    .unwrap();
+    out.push_str("\tchain prerouting {\n");
+    writeln!(out, "\t\tiifname \"{wan}\" ether saddr {bridge_mac} drop").unwrap();
+    writeln!(
+        out,
+        "\t\tmeta ibrname \"{LAN_BRIDGE}\" iifname != \"{wan}\" ip saddr != {{ 0.0.0.0, {lan_addr} }} update @ip_to_mac {{ ip saddr : ether saddr }}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\t\tmeta ibrname \"{LAN_BRIDGE}\" iifname != \"{wan}\" arp saddr ip != {{ 0.0.0.0, {lan_addr} }} update @ip_to_mac {{ arp saddr ip : ether saddr }}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\t\tmeta ibrname \"{LAN_BRIDGE}\" iifname != \"{wan}\" ip6 saddr != :: update @ip6_to_mac {{ ip6 saddr : ether saddr }}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\t\tiifname \"{wan}\" ether daddr {bridge_mac} ether daddr set ip daddr map @ip_to_mac"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\t\tiifname \"{wan}\" ether daddr {bridge_mac} ether daddr set ip6 daddr map @ip6_to_mac"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\t\tiifname \"{wan}\" ether daddr {bridge_mac} arp daddr ether set arp daddr ip map @ip_to_mac"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\t\tiifname \"{wan}\" ether daddr {bridge_mac} ether daddr set arp daddr ip map @ip_to_mac"
+    )
+    .unwrap();
+    out.push_str("\t}\n\n");
+    out.push_str("\tchain postrouting {\n");
+    writeln!(
+        out,
+        "\t\toifname \"{wan}\" arp saddr ether set {bridge_mac}"
+    )
+    .unwrap();
+    writeln!(out, "\t\toifname \"{wan}\" ether saddr set {bridge_mac}").unwrap();
+    out.push_str("\t}\n}\n");
+    out
+}
+
 /// Docker sets the kernel's forwarding policy to drop, which would stop a
 /// router routing. Its `DOCKER-USER` chain is the documented place to let
 /// other traffic through; ours is a chain it jumps to.
@@ -982,5 +1068,12 @@ mod tests {
         let nft = nftables(&config);
         assert!(!nft.contains("iifname \"br-lan\" jump from_internet"));
         assert!(nft.contains("oifname \"br-lan\" masquerade"));
+        assert!(bridge_nat(&router(), "52:78:c1:5b:23:96").is_empty());
+        let br = bridge_nat(&config, "52:78:c1:5b:23:96");
+        assert!(br.contains("table bridge beacon"));
+        assert!(br.contains("iifname \"enp1s0\" ether saddr 52:78:c1:5b:23:96 drop"));
+        assert!(br.contains("oifname \"enp1s0\" ether saddr set 52:78:c1:5b:23:96"));
+        assert!(br.contains("ip saddr != { 0.0.0.0, 10.10.10.254 }"));
+        assert_eq!(br.matches('{').count(), br.matches('}').count());
     }
 }

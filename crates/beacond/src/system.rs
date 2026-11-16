@@ -19,6 +19,20 @@ use crate::render::{self, Rendered, TABLE};
 const NETWORKD_DIR: &str = "/run/systemd/network";
 const UNIT_PREFIX: &str = "10-beacon-";
 
+pub(crate) fn read_bridge_mac(iface: &str) -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["-j", "link", "show", "dev", iface])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let raw = items.get(0)?.get("address")?.as_str()?;
+    let mac = crate::validate::mac_norm(raw)?;
+    (mac != "00:00:00:00:00:00").then_some(mac)
+}
+
 pub enum System {
     Real(Real),
     Demo(Demo),
@@ -428,6 +442,9 @@ impl Real {
                     "net/ipv4/conf/all/send_redirects",
                     "net/ipv4/conf/default/send_redirects",
                     "net/ipv4/conf/br-lan/send_redirects",
+                    "net/bridge/bridge-nf-call-iptables",
+                    "net/bridge/bridge-nf-call-ip6tables",
+                    "net/bridge/bridge-nf-call-arptables",
                 ] {
                     let _ = std::fs::write(Path::new("/proc/sys").join(knob), "0");
                 }
@@ -455,6 +472,7 @@ impl Real {
         if !active {
             // Not a router (any more): take our rules and programs away.
             let _ = output("nft", &["delete", "table", "inet", TABLE]).await;
+            let _ = output("nft", &["delete", "table", "bridge", TABLE]).await;
             let mut children = self.children.lock().await;
             let Children {
                 dnsmasq,
@@ -469,20 +487,42 @@ impl Real {
             return Ok(log);
         }
 
-        // The bridge must exist before anything binds to it.
+        // The bridge must exist (with an assigned MAC in shared mode) before anything binds to it.
+        let mut bridge_mac = None;
         for _ in 0..50 {
             if Path::new("/sys/class/net").join(LAN_BRIDGE).exists() {
-                break;
+                bridge_mac = read_bridge_mac(LAN_BRIDGE);
+                if config.wan.mode != beacon_proto::net::WanMode::Shared || bridge_mac.is_some() {
+                    break;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
+        let mut nftables = rendered.nftables;
+        if let Some(mac) = bridge_mac.as_deref() {
+            nftables.push_str(&render::bridge_nat(config, mac));
+        }
         let rules = self.run.join("beacon.nft");
-        write(&rules, &rendered.nftables, false)?;
+        write(&rules, &nftables, false)?;
         let rules = rules.to_string_lossy();
         // Check first: a file that does not parse must not half-load.
         output("nft", &["-c", "-f", &rules]).await?;
         output("nft", &["-f", &rules]).await?;
+        if config.wan.mode == beacon_proto::net::WanMode::Shared {
+            // `table bridge` / `meta ibrname` can autoload `br_netfilter`; disable
+            // bridge-nf-call-* again after loading rules so L2 bridged traffic
+            // never hits `table inet beacon` or conntrack.
+            for knob in [
+                "net/bridge/bridge-nf-call-iptables",
+                "net/bridge/bridge-nf-call-ip6tables",
+                "net/bridge/bridge-nf-call-arptables",
+            ] {
+                let _ = std::fs::write(Path::new("/proc/sys").join(knob), "0");
+            }
+        } else {
+            let _ = output("nft", &["delete", "table", "bridge", TABLE]).await;
+        }
         log.push(format!("nft -f {rules}"));
         if output("nft", &["list", "chain", "ip", "filter", "DOCKER-USER"])
             .await

@@ -168,7 +168,10 @@ fn render_to(
     run: &std::path::Path,
     dir: &std::path::Path,
 ) -> Result<usize, String> {
-    let rendered = render::all(config, run);
+    let mut rendered = render::all(config, run);
+    if let Some(mac) = system::read_bridge_mac(beacon_proto::net::LAN_BRIDGE) {
+        rendered.nftables.push_str(&render::bridge_nat(config, &mac));
+    }
     let mut files = vec![
         ("beacon.nft".to_owned(), rendered.nftables),
         ("docker.nft".to_owned(), rendered.docker),

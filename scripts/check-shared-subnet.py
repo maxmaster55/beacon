@@ -34,12 +34,12 @@ def main():
         'dns':{'upstream':['203.0.113.1']}}
     try:
         (work/'settings.json').write_text(json.dumps(settings))
-        sh(rules.BEACOND,'--data',str(work/'data'),'--render',str(work/'out'),'--config',str(work/'settings.json'))
         sh('ip','link','add','br-lan','type','bridge')
         sh('ip','addr','add','10.10.10.254/24','dev','br-lan')
         pair('wan0','mhome',modem)
         pair('lan0','client',ap)
         for dev in ('wan0','lan0'):sh('ip','link','set',dev,'master','br-lan','up')
+        sh(rules.BEACOND,'--data',str(work/'data'),'--render',str(work/'out'),'--config',str(work/'settings.json'))
         pair('mwifi','client',wifi)
         sh('ip','link','set','mwifi','netns',modem.pid)
         pair('uplink','isp',internet)
@@ -64,6 +64,9 @@ def main():
         r=modem.run(rules.NFT,'-f','-',input=modem_nat)
         assert r.returncode==0,r.stderr
         sh(rules.NFT,'-f',str(work/'out/beacon.nft'))
+        for knob in ('bridge-nf-call-iptables','bridge-nf-call-ip6tables','bridge-nf-call-arptables'):
+            p=Path('/proc/sys/net/bridge')/knob
+            if p.exists():p.write_text('0')
         for ns,port in ((internet,'9000'),(ap,'8000')):
             server=ns.spawn(sys.executable,'-c',rules.SERVER,port)
             daemons.append(server);server.stdout.readline()
@@ -99,6 +102,9 @@ while True:
         (work/'settings.json').write_text(json.dumps(settings))
         sh(rules.BEACOND,'--data',str(work/'data'),'--render',str(work/'out'),'--config',str(work/'settings.json'))
         sh(rules.NFT,'-f',str(work/'out/beacon.nft'))
+        for knob in ('bridge-nf-call-iptables','bridge-nf-call-ip6tables','bridge-nf-call-arptables'):
+            p=Path('/proc/sys/net/bridge')/knob
+            if p.exists():p.write_text('0')
         check('Beacon can block internet for a modem Wi-Fi-side device',rules.connect(wifi,'203.0.113.1',9000) is None)
         check('blocking internet preserves local access across the two Wi-Fi sides',rules.connect(wifi,'10.10.10.50',8000)=='10.10.10.60')
         failed=rules.results.count(False)
