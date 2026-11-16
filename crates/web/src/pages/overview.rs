@@ -7,7 +7,7 @@ use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LA
 use beacon_proto::{Level, Range};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use weaver_layout::{AnimatedLayout, Rect};
+use weaver_layout::{AnimatedLayout, DragReorder, Rect};
 
 use crate::fmt;
 use crate::mascot::{self, LiveMascot};
@@ -70,7 +70,9 @@ fn save_widgets(list: &[String]) {
     }
 }
 
-fn measure_widgets() -> HashMap<String, Rect> {
+const TRANSLATE_EPSILON: f64 = 0.4;
+
+fn measure_widgets(layout: &AnimatedLayout<String>) -> HashMap<String, Rect> {
     let mut map = HashMap::new();
     let Some(grid) = document().get_element_by_id("widgets-grid") else { return map };
     let children = grid.children();
@@ -78,9 +80,27 @@ fn measure_widgets() -> HashMap<String, Rect> {
         let Some(el) = children.item(i) else { continue };
         let Some(id) = el.get_attribute("data-widget") else { continue };
         let r = el.get_bounding_client_rect();
-        map.insert(id, Rect::new(r.left(), r.top(), r.width(), r.height()));
+        let raw = Rect::new(r.left(), r.top(), r.width(), r.height());
+        map.insert(id.clone(), layout.strip_offset(&id, raw, TRANSLATE_EPSILON));
     }
     map
+}
+
+fn apply_transforms(layout: &AnimatedLayout<String>) {
+    let Some(grid) = document().get_element_by_id("widgets-grid") else { return };
+    let children = grid.children();
+    for i in 0..children.length() {
+        let Some(el) = children.item(i) else { continue };
+        let Some(key) = el.get_attribute("data-widget") else { continue };
+        let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>() else { continue };
+        if let Some((dx, dy)) = layout.translation(&key, TRANSLATE_EPSILON) {
+            let _ = html_el
+                .style()
+                .set_property("translate", &format!("{dx:.1}px {dy:.1}px"));
+        } else {
+            let _ = html_el.style().remove_property("translate");
+        }
+    }
 }
 
 fn full_width_widget(id: &str) -> bool {
@@ -99,6 +119,7 @@ pub fn Overview() -> impl IntoView {
     let active = RwSignal::new(load_widgets());
     let customizing = RwSignal::new(false);
     let anim = StoredValue::new(AnimatedLayout::<String>::expressive());
+    let reorder = StoredValue::new(DragReorder::<String>::new());
     let ticker = StoredValue::new(None::<u32>);
     on_cleanup(move || {
         if let Some(id) = ticker.get_value() {
@@ -107,39 +128,22 @@ pub fn Overview() -> impl IntoView {
     });
 
     let run_flip = move |before: HashMap<String, Rect>| {
-        request_animation_frame(move || {
-            let after = measure_widgets();
+        wasm_bindgen_futures::spawn_local(async move {
+            let after = anim.with_value(measure_widgets);
             if after.is_empty() {
                 return;
             }
             anim.update_value(|layout| {
                 layout.set_reduced_motion(motion::reduced_motion());
-                layout.set_targets(after.iter().map(|(k, r)| (k.clone(), *r)));
-                for (k, old_rect) in &before {
-                    layout.start_from(k, *old_rect);
-                }
+                layout.transition(&before, after);
+                apply_transforms(layout);
             });
             if ticker.get_value().is_none() {
                 let id = motion::add_ticker(move |dt| {
                     let mut moving = false;
                     anim.update_value(|layout| {
                         moving = layout.advance(dt);
-                        let Some(grid) = document().get_element_by_id("widgets-grid") else { return };
-                        let children = grid.children();
-                        for i in 0..children.length() {
-                            let Some(el) = children.item(i) else { continue };
-                            let Some(key) = el.get_attribute("data-widget") else { continue };
-                            let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>() else { continue };
-                            if let (Some(now), Some(target)) = (layout.rect(&key), layout.target(&key)) {
-                                let dx = now.x - target.x;
-                                let dy = now.y - target.y;
-                                if dx.abs() > 0.4 || dy.abs() > 0.4 {
-                                    let _ = html_el.style().set_property("translate", &format!("{dx:.1}px {dy:.1}px"));
-                                } else {
-                                    let _ = html_el.style().remove_property("translate");
-                                }
-                            }
-                        }
+                        apply_transforms(layout);
                     });
                     if !moving {
                         ticker.set_value(None);
@@ -153,7 +157,7 @@ pub fn Overview() -> impl IntoView {
 
     let has = move |id: &'static str| active.with(|list| list.iter().any(|w| w == id));
     let toggle = move |id: &'static str| {
-        let before = measure_widgets();
+        let before = anim.with_value(measure_widgets);
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| w == id) {
                 list.remove(pos);
@@ -165,28 +169,8 @@ pub fn Overview() -> impl IntoView {
         run_flip(before);
     };
     let dragging = RwSignal::new(None::<String>);
-    let move_to = move |src: String, dst: String| {
-        if src == dst {
-            return;
-        }
-        let before = measure_widgets();
-        let mut changed = false;
-        active.update(|list| {
-            let Some(from) = list.iter().position(|w| *w == src) else { return };
-            let Some(to) = list.iter().position(|w| *w == dst) else { return };
-            if from != to {
-                let item = list.remove(from);
-                list.insert(to, item);
-                save_widgets(list);
-                changed = true;
-            }
-        });
-        if changed {
-            run_flip(before);
-        }
-    };
     let shift = move |id: String, dir: isize| {
-        let before = measure_widgets();
+        let before = anim.with_value(measure_widgets);
         active.update(|list| {
             if let Some(pos) = list.iter().position(|w| *w == id) {
                 let next = (pos as isize + dir).clamp(0, list.len().saturating_sub(1) as isize) as usize;
@@ -216,7 +200,7 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
-                                    let before = measure_widgets();
+                                    let before = anim.with_value(measure_widgets);
                                     let all: Vec<String> = ALL_WIDGETS.iter().map(|(k, _)| (*k).to_owned()).collect();
                                     save_widgets(&all);
                                     active.set(all);
@@ -229,7 +213,7 @@ pub fn Overview() -> impl IntoView {
                                 class="more"
                                 type="button"
                                 on:click=move |_| {
-                                    let before = measure_widgets();
+                                    let before = anim.with_value(measure_widgets);
                                     let def: Vec<String> = DEFAULT_WIDGETS.iter().map(|k| (*k).to_owned()).collect();
                                     save_widgets(&def);
                                     active.set(def);
@@ -312,21 +296,38 @@ pub fn Overview() -> impl IntoView {
                                 draggable="true"
                                 on:dragstart=move |_| {
                                     dragging.set(Some(id_drag.clone()));
+                                    reorder.update_value(|r| r.start(id_drag.clone()));
                                 }
                                 on:dragover=move |ev| {
                                     ev.prevent_default();
-                                    if let Some(src) = dragging.get_untracked() {
-                                        if src != id_over {
-                                            move_to(src, id_over.clone());
-                                        }
+                                    let now = js_sys::Date::now();
+                                    if !reorder.with_value(|r| r.can_consider(&id_over, now)) {
+                                        return;
+                                    }
+                                    let before = anim.with_value(measure_widgets);
+                                    let px = f64::from(ev.client_x());
+                                    let py = f64::from(ev.client_y());
+                                    let mut changed = false;
+                                    active.update(|list| {
+                                        reorder.update_value(|r| {
+                                            if r.reorder(list, &id_over, &before, px, py, now) {
+                                                save_widgets(list);
+                                                changed = true;
+                                            }
+                                        });
+                                    });
+                                    if changed {
+                                        run_flip(before);
                                     }
                                 }
                                 on:drop=move |ev| {
                                     ev.prevent_default();
                                     dragging.set(None);
+                                    reorder.update_value(DragReorder::end);
                                 }
                                 on:dragend=move |_| {
                                     dragging.set(None);
+                                    reorder.update_value(DragReorder::end);
                                 }
                             >
                                 <Show when=move || customizing.get()>
@@ -361,7 +362,7 @@ pub fn Overview() -> impl IntoView {
                                                 on:click={
                                                     let id_hide = id_hide.clone();
                                                     move |_| {
-                                                        let before = measure_widgets();
+                                                        let before = anim.with_value(measure_widgets);
                                                         active.update(|list| {
                                                             list.retain(|w| *w != id_hide);
                                                             save_widgets(list);

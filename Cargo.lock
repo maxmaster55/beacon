@@ -2685,7 +2685,7 @@ source = "git+https://github.com/maxmaster55/weaver-icons#841ef1aefe275b92144481
 [[package]]
 name = "weaver-layout"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/weaver-layout#bfcdeb76706d770d34cbeeeae5954450cb908241"
+source = "git+https://github.com/maxmaster55/weaver-layout#f4b341eb2a0421176962237cbd522ee484a8677e"
 dependencies = [
  "weaver-motion",
 ]

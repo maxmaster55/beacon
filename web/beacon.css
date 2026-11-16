@@ -111,6 +111,7 @@ main{flex:1;min-width:0;padding:24px 32px 120px 12px;display:flex;flex-direction
 .widget-slot{display:flex;flex-direction:column;gap:8px;min-width:0;cursor:grab;transition:opacity .15s ease,transform .15s ease-out}
 .widget-slot:active{cursor:grabbing}
 .widget-slot.dragging{opacity:.5;transform:scale(.98)}
+.widget-slot.dragging>*{pointer-events:none}
 .widget-slot.full{flex:1 1 100%}
 .widget-slot.half{flex:1 1 380px}
 .widget-slot>.panel{flex:1}
