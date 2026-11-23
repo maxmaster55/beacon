@@ -198,17 +198,10 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
     let shared = shared.clone();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
-        let still_waiting = shared
-            .stage
-            .lock()
-            .unwrap()
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation == generation);
-        if still_waiting {
-            let why = "Nobody pressed Keep in time, so the earlier settings are back.";
-            let _ = revert(&shared, why).await;
-        }
+        let why = "Nobody pressed Keep in time, so the earlier settings are back.";
+        // Only this change: one kept, and another applied while the timer
+        // woke up, stays.
+        let _ = go_back(&shared, why, Some(generation)).await;
     });
     Ok(())
 }
@@ -247,9 +240,20 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
 /// Goes back to the settings from before the last apply. The draft stays,
 /// so the change can be corrected and tried again.
 pub async fn revert(shared: &Arc<Shared>, why: &str) -> Result<(), String> {
+    go_back(shared, why, None).await
+}
+
+/// Goes back from the waiting change, or, given a generation, only when
+/// that is the change still waiting. The check is made under the apply
+/// lock, so nothing can keep or apply between it and going back.
+async fn go_back(shared: &Arc<Shared>, why: &str, only: Option<u64>) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
     let previous = {
         let mut stage = shared.stage.lock().unwrap();
+        let waiting = stage.pending.as_ref().map(|pending| pending.generation);
+        if only.is_some_and(|generation| waiting != Some(generation)) {
+            return Err("That change is no longer the one waiting.".into());
+        }
         let pending = stage
             .pending
             .take()
