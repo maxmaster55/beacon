@@ -606,7 +606,11 @@ pub fn dnsmasq(config: &Config, run: &Path) -> String {
     writeln!(out, "domain={domain}\nlocal=/{domain}/\nexpand-hosts").unwrap();
     writeln!(out, "host-record=router.{domain},{}", lan.addr).unwrap();
     for record in &config.dns.records {
-        writeln!(out, "host-record={},{}", record.name, record.ip).unwrap();
+        match record.name.strip_prefix("*.") {
+            // dnsmasq's `address=/name/` covers the name and all under it.
+            Some(under) => writeln!(out, "address=/{under}/{}", record.ip).unwrap(),
+            None => writeln!(out, "host-record={},{}", record.name, record.ip).unwrap(),
+        }
     }
     for name in &config.dns.deny {
         writeln!(out, "address=/{name}/#").unwrap();
@@ -998,6 +1002,20 @@ mod tests {
         assert!(text.contains("dhcp-leasefile=/var/lib/beacon/run/leases"));
         // With blocking off there is no blocklist to include.
         assert!(!dnsmasq(&router(), Path::new("/r")).contains("conf-file="));
+    }
+
+    #[test]
+    fn a_wildcard_record_answers_for_every_name_under_it() {
+        let mut config = router();
+        let record = |name: &str| beacon_proto::net::Record {
+            name: name.into(),
+            ip: "192.168.1.9".into(),
+        };
+        config.dns.records = vec![record("nas.lan"), record("*.box")];
+        let text = dnsmasq(&config, Path::new("/r"));
+        assert!(text.contains("host-record=nas.lan,192.168.1.9\n"));
+        assert!(text.contains("address=/box/192.168.1.9\n"));
+        assert!(!text.contains("*"));
     }
 
     #[test]

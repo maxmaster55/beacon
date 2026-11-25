@@ -350,9 +350,11 @@ pub fn check(mut config: Config) -> Result<Config, String> {
     }
     for record in &mut dns.records {
         record.name = record.name.trim().trim_matches('.').to_ascii_lowercase();
-        if !name_ok(&record.name) {
+        // `*.home` answers for every name under `home`, and `home` itself.
+        let plain = record.name.strip_prefix("*.").unwrap_or(&record.name);
+        if !name_ok(plain) {
             return Err(format!(
-                "DNS: \"{}\" is not a name like nas.lan.",
+                "DNS: \"{}\" is not a name like nas.lan or *.nas.lan.",
                 record.name
             ));
         }
@@ -922,6 +924,23 @@ mod tests {
     fn the_default_configuration_is_valid() {
         assert_eq!(check(Config::default()).unwrap(), Config::default());
         check(sample()).unwrap();
+    }
+
+    #[test]
+    fn dns_records_may_be_wildcards() {
+        let with = |name: &str| {
+            let mut config = sample();
+            config.dns.records = vec![beacon_proto::net::Record {
+                name: name.into(),
+                ip: "192.168.1.9".into(),
+            }];
+            check(config)
+        };
+        assert_eq!(with("*.Box.").unwrap().dns.records[0].name, "*.box");
+        with("nas.lan").unwrap();
+        for bad in ["*", "*.", "a.*.lan", "*box", "*.*.box"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

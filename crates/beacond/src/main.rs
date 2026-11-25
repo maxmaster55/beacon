@@ -342,7 +342,11 @@ async fn main() {
                 return;
             };
             while signal.recv().await.is_some() {
-                let has_pending = shared.stage.lock().unwrap().kept() != &shared.stage.lock().unwrap().applied;
+                // One lock: taking it twice in one expression waits on itself for ever.
+                let has_pending = {
+                    let stage = shared.stage.lock().unwrap();
+                    stage.kept() != &stage.applied
+                };
                 if has_pending {
                     if let Err(message) = stage::keep(&shared).await {
                         beacon_kit::log!("Headless confirmation: {message}");
