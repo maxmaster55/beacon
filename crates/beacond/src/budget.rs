@@ -211,21 +211,27 @@ fn keep(shared: &Shared, held: Option<Held>) {
     *shared.reading.lock().unwrap() = held;
 }
 
+/// The period today is in, and whether `held` still belongs to it: a figure
+/// is for one period, and lapses when that ends or the renewal day moves.
+fn period_with(reset_day: u8, held: Option<&Held>, today: NaiveDate) -> (Period, bool) {
+    let renews = held.and_then(|held| parse_day(&held.reading.renews_on));
+    let now = period(reset_day, renews, today);
+    match held {
+        Some(held) if held.start != day_key(now.start) => (period(reset_day, None, today), false),
+        _ => (now, true),
+    }
+}
+
 /// The period today is in and the provider's figure for it, if one is
-/// held. A figure for a period that has ended is let go.
+/// held. A figure that has lapsed is let go.
 pub fn current(shared: &Shared, budget: &Budget, today: NaiveDate) -> (Period, Option<Held>) {
     let held = shared.reading.lock().unwrap().clone();
-    let renews = held
-        .as_ref()
-        .and_then(|held| parse_day(&held.reading.renews_on));
-    let now = period(budget.reset_day, renews, today);
-    match held {
-        Some(old) if old.start != day_key(now.start) => {
-            keep(shared, None);
-            (period(budget.reset_day, None, today), None)
-        }
-        held => (now, held),
+    let (period, still) = period_with(budget.reset_day, held.as_ref(), today);
+    if !still {
+        keep(shared, None);
+        return (period, None);
     }
+    (period, held)
 }
 
 /// Uses the provider's figure from now on. Says what was done, or why not.
@@ -374,6 +380,34 @@ mod tests {
             period(1, renews, date(2026, 12, 17)),
             span(date(2026, 12, 1), date(2027, 1, 1))
         );
+    }
+
+    #[test]
+    fn a_figure_lapses_when_its_period_ends_or_the_renewal_day_moves() {
+        let held = |renews_on: &str, start| Held {
+            reading: Reading {
+                remaining: 1,
+                total: 2,
+                renews_on: renews_on.into(),
+                taken_at: 1,
+            },
+            start,
+            adjust: 0,
+        };
+        // The provider said it renews on the 17th.
+        let dated = held("2026-12-17", 20261117);
+        let (found, still) = period_with(1, Some(&dated), date(2026, 12, 16));
+        assert!(still);
+        assert_eq!(found, span(date(2026, 11, 17), date(2026, 12, 17)));
+        let (found, still) = period_with(1, Some(&dated), date(2026, 12, 17));
+        assert!(!still);
+        assert_eq!(found, span(date(2026, 12, 1), date(2027, 1, 1)));
+        // Without a date it follows the renewal day.
+        let undated = held("", 20261101);
+        assert!(period_with(1, Some(&undated), date(2026, 11, 30)).1);
+        assert!(!period_with(1, Some(&undated), date(2026, 12, 1)).1);
+        assert!(!period_with(17, Some(&undated), date(2026, 11, 30)).1);
+        assert!(period_with(17, None, date(2026, 11, 30)).1);
     }
 
     #[test]
