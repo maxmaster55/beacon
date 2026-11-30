@@ -1,7 +1,7 @@
 //! One device's page: what it is using, and the rules the router applies
 //! to it.
 
-use beacon_proto::net::{ClientMsg, DeviceRule};
+use beacon_proto::net::{ClientMsg, DeviceRule, Used};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -12,6 +12,11 @@ use crate::route::go;
 use crate::store::store;
 use crate::ui::sheet::read;
 use crate::ui::{Icon, Panel, SetRow, Stat, Switch};
+
+/// Use over some time, as its two directions.
+fn both_ways(used: Used) -> String {
+    format!("{} down, {} up", fmt::size(used.down), fmt::size(used.up))
+}
 
 #[component]
 pub fn DevicePage(#[prop(into)] mac: Signal<String>) -> impl IntoView {
@@ -43,6 +48,7 @@ pub fn DevicePage(#[prop(into)] mac: Signal<String>) -> impl IntoView {
     let (down, down_unit) = split(|d| fmt::rate(d.down));
     let (up, up_unit) = split(|d| fmt::rate(d.up));
     let (today, today_unit) = split(|d| fmt::size(d.today.total()));
+    let (period, period_unit) = split(|d| fmt::size(d.period.total()));
 
     let rename = move |_| {
         let mac = mac.get_untracked();
@@ -82,6 +88,11 @@ pub fn DevicePage(#[prop(into)] mac: Signal<String>) -> impl IntoView {
                 </Stat>
                 <Stat tone="s3" label="Today">
                     <div class="stat-num"><span id="device-today">{today}</span><small id="device-today-unit">{today_unit}</small></div>
+                    <div class="stat-foot" id="device-today-foot">{read_device(|d| both_ways(d.today))}</div>
+                </Stat>
+                <Stat tone="s4" label="This period">
+                    <div class="stat-num"><span id="device-period">{period}</span><small id="device-period-unit">{period_unit}</small></div>
+                    <div class="stat-foot" id="device-period-foot">{read_device(|d| both_ways(d.period))}</div>
                 </Stat>
             </section>
             <div class="row top">

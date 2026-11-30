@@ -12,6 +12,7 @@ use crate::fmt;
 use crate::mascot::{self, LiveMascot};
 use crate::motion::{self, Spring};
 use crate::pages::devices::{icon_for, medium_word};
+use crate::pages::settings::budget;
 use crate::store::store;
 use crate::ui::chart::{HistoryChart, Metric};
 use crate::ui::controls::Switch;
@@ -25,6 +26,24 @@ const TALKER_LINGER_MS: f64 = 15_000.0;
 /// How much more a device outside the list must use to replace one in it.
 const TALKER_STICKINESS: f64 = 1.25;
 const WIDGETS_KEY: &str = "beacon-widgets";
+/// The widgets there were when the list was saved, so that one added since
+/// can join a list saved before it existed.
+const KNOWN_KEY: &str = "beacon-widgets-known";
+/// What a list saved before Beacon remembered what it offered knew.
+const FIRST_WIDGETS: &[&str] = &[
+    "figures",
+    "talkers",
+    "links",
+    "dns_shield",
+    "dhcp_pool",
+    "wifi_ap",
+    "firewall",
+    "lookups",
+    "history",
+    "quick_actions",
+    "vpn",
+    "activity",
+];
 
 const ALL_WIDGETS: &[(&str, &str)] = &[
     ("figures", "Key figures"),
@@ -38,6 +57,7 @@ const ALL_WIDGETS: &[(&str, &str)] = &[
     ("history", "History chart"),
     ("quick_actions", "Quick actions"),
     ("vpn", "VPN peers"),
+    ("budget", "Data budget"),
     ("activity", "Recent activity"),
 ];
 
@@ -51,26 +71,45 @@ const DEFAULT_WIDGETS: &[&str] = &[
     "firewall",
     "history",
     "quick_actions",
+    "budget",
     "activity",
 ];
 
+fn read_list(key: &str) -> Option<Vec<String>> {
+    let raw = window().local_storage().ok().flatten()?.get_item(key).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_list<T: serde::Serialize>(key: &str, list: &[T]) {
+    if let Some(storage) = window().local_storage().ok().flatten() {
+        if let Ok(json) = serde_json::to_string(list) {
+            let _ = storage.set_item(key, &json);
+        }
+    }
+}
+
+/// The saved layout, with any default widget that is new since it was saved.
 fn load_widgets() -> Vec<String> {
-    window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|s| s.get_item(WIDGETS_KEY).ok().flatten())
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| DEFAULT_WIDGETS.iter().map(|s| (*s).to_owned()).collect())
+    let Some(mut list) = read_list(WIDGETS_KEY).filter(|list| !list.is_empty()) else {
+        return DEFAULT_WIDGETS.iter().map(|s| (*s).to_owned()).collect();
+    };
+    let known = read_list(KNOWN_KEY).unwrap_or_else(|| FIRST_WIDGETS.iter().map(|s| (*s).to_owned()).collect());
+    let added: Vec<String> = DEFAULT_WIDGETS
+        .iter()
+        .filter(|id| !known.iter().any(|k| k == *id) && !list.iter().any(|w| w == *id))
+        .map(|id| (*id).to_owned())
+        .collect();
+    if !added.is_empty() || known.iter().map(String::as_str).ne(ALL_WIDGETS.iter().map(|(id, _)| *id)) {
+        list.extend(added);
+        save_widgets(&list);
+    }
+    list
 }
 
 fn save_widgets(list: &[String]) {
-    if let Some(storage) = window().local_storage().ok().flatten() {
-        if let Ok(json) = serde_json::to_string(list) {
-            let _ = storage.set_item(WIDGETS_KEY, &json);
-        }
-    }
+    write_list(WIDGETS_KEY, list);
+    let known: Vec<&str> = ALL_WIDGETS.iter().map(|(id, _)| *id).collect();
+    write_list(KNOWN_KEY, &known);
 }
 
 fn full_width_widget(id: &str) -> bool {
@@ -204,6 +243,7 @@ pub fn Overview() -> impl IntoView {
                             "history" => History().into_any(),
                             "quick_actions" => QuickActionsWidget().into_any(),
                             "vpn" => VpnWidget().into_any(),
+                            "budget" => BudgetWidget().into_any(),
                             "activity" => view! {
                                 <section class="panel enter" style="--i:7" aria-label="Recent activity">
                                     <div class="panel-head">
@@ -484,13 +524,12 @@ fn Figures() -> impl IntoView {
     let bar = Spring::follow(0.0, "default", move || share.get());
     let latency_ms = Memo::new(move |_| snap.with(|s| s.internet.latency_ms));
     let latency = Spring::follow(0.0, "default", move || latency_ms.get().unwrap_or(0.0) as f64);
-    const GB: f64 = 1_073_741_824.0;
     let used = Memo::new(move |_| {
         let used = snap.with(|s| s.internet.today_down + s.internet.today_up) as f64;
-        if used >= GB {
-            (used / GB, "GB")
+        if used >= fmt::GB {
+            (used / fmt::GB, "GB")
         } else {
-            (used / 1_048_576.0, "MB")
+            (used / fmt::MB, "MB")
         }
     });
     let today = Spring::follow(0.0, "default", move || used.get().0);
@@ -560,7 +599,13 @@ fn Figures() -> impl IntoView {
                 <div class="stat-foot" id="today-foot">
                     {move || {
                         snap.with(|s| {
-                            format!("{} down, {} up", fmt::size(s.internet.today_down), fmt::size(s.internet.today_up))
+                            let mut foot =
+                                format!("{} down, {} up", fmt::size(s.internet.today_down), fmt::size(s.internet.today_up));
+                            if let Some(budget) = &s.budget {
+                                let left = fmt::size(budget.allowance.saturating_sub(budget.used));
+                                foot.push_str(&format!(" · {left} left this period"));
+                            }
+                            foot
                         })
                     }}
                 </div>
@@ -694,6 +739,8 @@ fn Alert(key: String) -> impl IntoView {
             .into_any()
     } else if key == "setup" {
         view! { <span class="actions"><a class="more" href="#settings/internet">"Open Settings"</a></span> }.into_any()
+    } else if key.starts_with("budget") {
+        view! { <span class="actions"><a class="more" href="#settings/budget">"Data budget"</a></span> }.into_any()
     } else {
         ().into_any()
     };
@@ -945,6 +992,44 @@ fn History() -> impl IntoView {
                 </div>
             </div>
             <HistoryChart metric=metric />
+        </section>
+    }
+}
+
+/// How much of the data budget is used, and how to make the rest last.
+#[component]
+fn BudgetWidget() -> impl IntoView {
+    let store = store();
+    let on = Memo::new(move |_| store.snap.with(|s| s.budget.is_some()));
+    let status = budget::status();
+    let share = budget::used_share(status);
+    view! {
+        <section class="panel grow2 enter" style="--i:5" aria-label="Data budget" id="budget-widget">
+            <div class="panel-head">
+                <h2>"Data budget"</h2>
+                <a class="more" href="#settings/budget">{move || if on.get() { "Budget settings" } else { "Set one" }}</a>
+            </div>
+            <Show
+                when=move || on.get()
+                fallback=|| view! { <p class="empty">"No data budget is set. If your provider allows so much a month, Beacon can count it and warn you in time."</p> }
+            >
+                <p>
+                    <b id="budget-used">
+                        {move || status.with(|b| format!("{} of {} GB", fmt::gb(b.used), fmt::gb(b.allowance)))}
+                    </b>
+                    {move || format!(" · {}", budget::state_word(status.with(|b| b.state)))}
+                </p>
+                <div class="meter">
+                    <div class="meter-fill" id="budget-widget-bar" style:transform=move || format!("scaleX({:.4})", share.get().clamp(0.0, 1.0))></div>
+                </div>
+                <p class="note">
+                    {move || {
+                        status.with(|b| {
+                            format!("Renews in {} · {} a day keeps it going", budget::days_until(b.renews), fmt::size(b.today_share))
+                        })
+                    }}
+                </p>
+            </Show>
         </section>
     }
 }

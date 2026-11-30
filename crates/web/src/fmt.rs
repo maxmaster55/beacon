@@ -10,10 +10,18 @@ pub fn fraction(used: u64, total: u64) -> f64 {
     }
 }
 
-const MB: f64 = 1_048_576.0;
-const GB: f64 = 1_073_741_824.0;
+pub const MB: f64 = 1_048_576.0;
+pub const GB: f64 = 1_073_741_824.0;
 
-
+/// Gigabytes without the unit, for "83.2 of 140 GB": a decimal below 100.
+pub fn gb(amount: u64) -> String {
+    let gb = amount as f64 / GB;
+    if gb < 100.0 {
+        format!("{gb:.1}")
+    } else {
+        format!("{gb:.0}")
+    }
+}
 
 /// A size on its own, in whichever unit reads best: "812 KB", "1.4 GB".
 pub fn size(amount: u64) -> String {
@@ -63,14 +71,19 @@ pub fn clock(unix_seconds: u64) -> String {
     format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
 }
 
-/// A Unix time as a local day and time: "14 Nov 21:04".
-pub fn day_time(unix_seconds: u64) -> String {
+/// A Unix time as a local day: "14 Nov".
+pub fn day(unix_seconds: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let date = date(unix_seconds);
     let month = MONTHS[(date.get_month() as usize).min(11)];
-    format!("{} {month} {}", date.get_date(), clock(unix_seconds))
+    format!("{} {month}", date.get_date())
+}
+
+/// A Unix time as a local day and time: "14 Nov 21:04".
+pub fn day_time(unix_seconds: u64) -> String {
+    format!("{} {}", day(unix_seconds), clock(unix_seconds))
 }
 
 /// A Unix time as a short local weekday: "Sat".
