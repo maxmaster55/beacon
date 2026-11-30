@@ -17,7 +17,7 @@ pub struct Host {
     pub medium: Medium,
     pub signal: Option<i32>,
     pub online: bool,
-    /// Bytes from and to the internet since counting began.
+    /// Bytes from and to the internet since its counter began.
     pub down_total: u64,
     pub up_total: u64,
 }
@@ -35,9 +35,14 @@ pub struct PeerSeen {
 pub struct Observed {
     pub links: Vec<Link>,
     pub hosts: Vec<Host>,
-    /// Bytes through the internet port since boot.
+    /// Bytes from and to the internet: Beacon's line counters while its
+    /// rules are loaded, else the internet port's own since boot.
     pub wan_rx: u64,
     pub wan_tx: u64,
+    /// True when `wan_rx` and `wan_tx` come from Beacon's line counters.
+    pub line_counted: bool,
+    /// True when each device's downloads could be read.
+    pub metered: bool,
     pub connections: u64,
     /// Packets from the internet dropped since the rules were loaded.
     pub dropped: u64,
@@ -140,7 +145,7 @@ pub fn parse_stations(text: &str) -> Vec<(String, Option<i32>)> {
     stations
 }
 
-/// `nft -j list set`: bytes counted per address.
+/// `nft -j list set`: bytes counted per element, here a hardware address.
 pub fn parse_acct(json: &str) -> HashMap<String, u64> {
     let mut totals = HashMap::new();
     let Ok(root) = serde_json::from_str::<Value>(json) else {
@@ -156,17 +161,23 @@ pub fn parse_acct(json: &str) -> HashMap<String, u64> {
     totals
 }
 
-/// `nft -j list counter`: packets counted.
-pub fn parse_counter(json: &str) -> u64 {
-    serde_json::from_str::<Value>(json)
-        .ok()
-        .and_then(|root| {
-            root["nftables"]
-                .as_array()?
-                .iter()
-                .find_map(|item| item["counter"]["packets"].as_u64())
+/// `nft -j list counters table ...`: packets and bytes, by counter name.
+pub fn parse_counters(json: &str) -> HashMap<String, (u64, u64)> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return HashMap::new();
+    };
+    root["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let counter = &item["counter"];
+            Some((
+                counter["name"].as_str()?.to_owned(),
+                (counter["packets"].as_u64()?, counter["bytes"].as_u64()?),
+            ))
         })
-        .unwrap_or(0)
+        .collect()
 }
 
 /// `wg show <iface> dump`: the first line is the interface, the rest peers.
@@ -284,6 +295,22 @@ mod tests {
             (1731662800, 1000, 2000)
         );
         assert_eq!(peers[1].endpoint, "");
+    }
+
+    #[test]
+    fn counters_by_hardware_address_and_by_name() {
+        // From nft 1.0.9, for a set that forgets idle elements.
+        let json = r#"{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}, {"set": {"family": "bridge", "name": "acct_down", "table": "beacon_meter", "type": "ether_addr", "handle": 3, "size": 4096, "flags": ["timeout", "dynamic"], "timeout": 86400, "elem": [{"elem": {"val": "02:00:00:00:00:10", "expires": 86399, "counter": {"packets": 891, "bytes": 1807444}}}]}}]}"#;
+        assert_eq!(
+            parse_acct(json),
+            HashMap::from([("02:00:00:00:00:10".to_owned(), 1807444)])
+        );
+        let json = r#"{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}, {"counter": {"family": "inet", "name": "wan_dropped", "table": "beacon", "handle": 2, "packets": 0, "bytes": 0}}, {"counter": {"family": "inet", "name": "line_down", "table": "beacon", "handle": 3, "packets": 897, "bytes": 1807856}}, {"counter": {"family": "inet", "name": "line_up", "table": "beacon", "handle": 4, "packets": 2, "bytes": 168}}]}"#;
+        let counters = parse_counters(json);
+        assert_eq!(counters.len(), 3);
+        assert_eq!(counters["line_down"], (897, 1807856));
+        assert_eq!(counters["wan_dropped"], (0, 0));
+        assert!(parse_counters("not json").is_empty());
     }
 
     #[test]

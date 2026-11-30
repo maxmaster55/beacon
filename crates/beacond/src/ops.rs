@@ -9,7 +9,7 @@ use beacon_proto::Level;
 
 use crate::db::Store;
 use crate::validate::{mac_norm, name_ok, vpn_net};
-use crate::{keys, render, stage, watch, Shared, NOTIFY_KEY};
+use crate::{budget, keys, render, stage, watch, Shared, NOTIFY_KEY};
 
 fn notice(text: impl Into<String>) -> Vec<ServerMsg> {
     vec![ServerMsg::Notice { text: text.into() }]
@@ -124,13 +124,22 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
             .map_err(|_| "The test was interrupted.".to_owned())?;
             sent.map(|()| notice("Test notification sent."))
         }
+        ClientMsg::SetReading { reading } => budget::set_reading(shared, reading).map(notice),
+        ClientMsg::ClearReading => {
+            budget::clear_reading(shared);
+            Ok(notice("The data budget follows Beacon's own count again."))
+        }
     }
 }
 
 /// Puts the registry's current list into the snapshot, without waiting for
 /// the next observation.
 fn publish_devices(shared: &Shared) {
-    let devices = shared.registry.lock().unwrap().list();
+    let devices = {
+        let registry = shared.registry.lock().unwrap();
+        let usage = shared.usage.lock().unwrap();
+        registry.list(|mac| usage.of(mac))
+    };
     shared.snapshot.send_modify(|snapshot| {
         snapshot.alerts.retain(|alert| {
             // A device that has been looked at no longer needs attention.
@@ -308,7 +317,13 @@ fn file(config: &Config, kind: FileKind, run: &std::path::Path) -> (String, Stri
     };
     let rendered = render::all(config, run);
     match kind {
-        FileKind::Nftables => ("beacon.nft".into(), rendered.nftables),
+        FileKind::Nftables => (
+            "beacon.nft".into(),
+            format!(
+                "{}\n# ---- meter.nft ----\n{}",
+                rendered.nftables, rendered.meter
+            ),
+        ),
         FileKind::Dnsmasq => ("dnsmasq.conf".into(), rendered.dnsmasq),
         FileKind::Hostapd => (
             "hostapd.conf".into(),

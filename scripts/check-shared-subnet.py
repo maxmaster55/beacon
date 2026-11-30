@@ -25,6 +25,22 @@ def main():
         for command in commands:
             r=ns.run(*command)
             if r.returncode:raise RuntimeError(r.stderr)
+    def load_rules():
+        # As beacond does: both tables, then bridged traffic kept out of the IP hooks.
+        sh(rules.NFT,'-f',str(work/'out/beacon.nft'))
+        sh(rules.NFT,'-f',str(work/'out/meter.nft'))
+        for knob in ('bridge-nf-call-iptables','bridge-nf-call-ip6tables','bridge-nf-call-arptables'):
+            p=Path('/proc/sys/net/bridge')/knob
+            if p.exists():p.write_text('0')
+    def downloads():
+        root=json.loads(sh(rules.NFT,'-j','list','set','bridge','beacon_meter','acct_down').stdout)
+        return {e['elem']['val']:e['elem']['counter']['bytes'] for item in root['nftables'] for e in item.get('set',{}).get('elem',[])}
+    def uploads():
+        root=json.loads(sh(rules.NFT,'-j','list','set','inet','beacon','acct_up').stdout)
+        return {e['elem']['val']:e['elem']['counter']['bytes'] for item in root['nftables'] for e in item.get('set',{}).get('elem',[])}
+    def line_down():
+        root=json.loads(sh(rules.NFT,'-j','list','counters','table','inet','beacon').stdout)
+        return next(i['counter']['bytes'] for i in root['nftables'] if i.get('counter',{}).get('name')=='line_down')
     def pair(a,b,ns):
         sh('ip','link','add',a,'type','veth','peer','name',b)
         sh('ip','link','set',b,'netns',ns.pid)
@@ -63,16 +79,18 @@ def main():
         modem_nat='table ip modem {\n chain nat {\n type nat hook postrouting priority srcnat;\n oifname "uplink" masquerade\n }\n}\n'
         r=modem.run(rules.NFT,'-f','-',input=modem_nat)
         assert r.returncode==0,r.stderr
-        sh(rules.NFT,'-f',str(work/'out/beacon.nft'))
-        for knob in ('bridge-nf-call-iptables','bridge-nf-call-ip6tables','bridge-nf-call-arptables'):
-            p=Path('/proc/sys/net/bridge')/knob
-            if p.exists():p.write_text('0')
+        load_rules()
         for ns,port in ((internet,'9000'),(ap,'8000')):
             server=ns.spawn(sys.executable,'-c',rules.SERVER,port)
             daemons.append(server);server.stdout.readline()
         check('AP-side client reaches internet through Beacon and the modem',rules.connect(ap,'203.0.113.1',9000)=='203.0.113.2')
         check('modem Wi-Fi-side client also reaches internet through Beacon',rules.connect(wifi,'203.0.113.1',9000)=='203.0.113.2')
+        down,up=downloads(),uploads()
+        for label,mac in (('AP-side','02:00:00:00:00:50'),('modem Wi-Fi-side',WIFI_MAC)):
+            check(label+' client downloads and uploads are counted by hardware address',down.get(mac,0)>0 and up.get(mac,0)>0,f'{down} {up}')
+        check('the line total is the sum of what the devices downloaded',line_down()==sum(down.values()),f'{line_down()} {down}')
         check('both Wi-Fi sides communicate directly in one subnet',rules.connect(wifi,'10.10.10.50',8000)=='10.10.10.60')
+        check('traffic between the two sides is not counted',downloads()==down,f'{down} -> {downloads()}')
         daemon=subprocess.Popen([rules.DNSMASQ,'--no-daemon','--conf-file='+str(work/'out/dnsmasq.conf')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         daemons.append(daemon);time.sleep(.5)
         check('shared-subnet DNS starts and resolves the router',daemon.poll() is None and rules.dns('10.10.10.254','router.lan')=='10.10.10.254')
@@ -101,10 +119,7 @@ while True:
         settings['devices']=[{'mac':WIFI_MAC,'blocked':True,'bed_from':'23:00','bed_to':'07:00'}]
         (work/'settings.json').write_text(json.dumps(settings))
         sh(rules.BEACOND,'--data',str(work/'data'),'--render',str(work/'out'),'--config',str(work/'settings.json'))
-        sh(rules.NFT,'-f',str(work/'out/beacon.nft'))
-        for knob in ('bridge-nf-call-iptables','bridge-nf-call-ip6tables','bridge-nf-call-arptables'):
-            p=Path('/proc/sys/net/bridge')/knob
-            if p.exists():p.write_text('0')
+        load_rules()
         check('Beacon can block internet for a modem Wi-Fi-side device',rules.connect(wifi,'203.0.113.1',9000) is None)
         check('blocking internet preserves local access across the two Wi-Fi sides',rules.connect(wifi,'10.10.10.50',8000)=='10.10.10.60')
         failed=rules.results.count(False)

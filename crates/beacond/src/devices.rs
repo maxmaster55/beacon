@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use beacon_proto::net::{Device, Medium};
+use beacon_proto::net::{Device, Medium, Used};
 
 use crate::db::Stored;
 use crate::observe::Host;
+use crate::usage::Counter;
 
 /// How long a device may stay unseen before its record is written, so a
 /// restart does not lose much. Its address or name changing writes at once.
@@ -19,14 +20,11 @@ struct Known {
     online: bool,
     medium: Medium,
     signal: Option<i32>,
-    /// Counters as last observed, to turn totals into rates.
-    down_total: u64,
-    up_total: u64,
-    /// False until the counters have been read once in this run.
-    primed: bool,
+    /// The kernel's counters, turned into what each observation added.
+    down_count: Counter,
+    up_count: Counter,
     down: f64,
     up: f64,
-    today: u64,
     saved_at: u64,
 }
 
@@ -37,13 +35,13 @@ pub struct Update {
     pub joined: Vec<String>,
     /// Records to write to the database.
     pub save: Vec<Stored>,
+    /// What each device used since the last observation, by hardware address.
+    pub used: Vec<(String, Used)>,
 }
 
 pub struct Registry {
     known: BTreeMap<String, Known>,
     vendors: Vendors,
-    /// The calendar day `today` counts for.
-    day: u32,
 }
 
 /// Hardware-address prefixes and who they belong to, from the system's copy
@@ -160,6 +158,7 @@ impl Known {
         };
         Device {
             mac: stored.mac.clone(),
+            // Use over time is kept by `usage`; `Registry::list` adds it.
             name,
             named,
             hostname: stored.hostname.clone(),
@@ -175,10 +174,10 @@ impl Known {
             signal_dbm: self.signal.filter(|_| self.online),
             down: self.down,
             up: self.up,
-            today: self.today,
             first_seen: stored.first_seen,
             last_seen: stored.last_seen,
             is_new: !stored.seen,
+            ..Device::default()
         }
     }
 }
@@ -194,43 +193,24 @@ impl Registry {
                     online: false,
                     medium: Medium::Unknown,
                     signal: None,
-                    down_total: 0,
-                    up_total: 0,
-                    primed: false,
+                    down_count: Counter::default(),
+                    up_count: Counter::default(),
                     down: 0.0,
                     up: 0.0,
-                    today: 0,
                     saved_at: stored.last_seen,
                     stored,
                 };
                 (known.stored.mac.clone(), known)
             })
             .collect();
-        Registry {
-            known,
-            vendors,
-            day: 0,
-        }
+        Registry { known, vendors }
     }
 
     /// Takes in one observation made `dt` seconds after the last. While
     /// `settling`, devices that turn up are not announced as new: on first
     /// start everything is new, and that is not news.
-    pub fn update(
-        &mut self,
-        hosts: &[Host],
-        now: u64,
-        dt: f64,
-        day: u32,
-        settling: bool,
-    ) -> Update {
+    pub fn update(&mut self, hosts: &[Host], now: u64, dt: f64, settling: bool) -> Update {
         let mut update = Update::default();
-        if day != self.day {
-            self.day = day;
-            for known in self.known.values_mut() {
-                known.today = 0;
-            }
-        }
         for known in self.known.values_mut() {
             known.online = false;
             known.down = 0.0;
@@ -249,14 +229,10 @@ impl Registry {
                 online: false,
                 medium: Medium::Unknown,
                 signal: None,
-                // Start from the current totals, so history before we looked
-                // does not arrive as one burst.
-                down_total: host.down_total,
-                up_total: host.up_total,
-                primed: true,
+                down_count: Counter::default(),
+                up_count: Counter::default(),
                 down: 0.0,
                 up: 0.0,
-                today: 0,
                 saved_at: 0,
             });
             if known.vendor.is_empty() {
@@ -280,25 +256,15 @@ impl Registry {
             }
             known.signal = host.signal;
             known.online = host.online;
-            // A counter that went backwards was reset with the rules.
-            let delta = |new: u64, old: u64| match (known.primed, new >= old) {
-                // The first reading only sets the starting point.
-                (false, _) => 0,
-                (true, true) => new - old,
-                (true, false) => new,
+            let used = Used {
+                down: known.down_count.take(host.down_total),
+                up: known.up_count.take(host.up_total),
             };
-            let (down, up) = (
-                delta(host.down_total, known.down_total),
-                delta(host.up_total, known.up_total),
-            );
-            known.down_total = host.down_total;
-            known.up_total = host.up_total;
-            known.primed = true;
             if dt > 0.0 {
-                known.down = down as f64 / dt;
-                known.up = up as f64 / dt;
+                known.down = used.down as f64 / dt;
+                known.up = used.up as f64 / dt;
             }
-            known.today += down + up;
+            update.used.push((host.mac.clone(), used));
             if host.online {
                 known.stored.last_seen = now;
             }
@@ -313,9 +279,18 @@ impl Registry {
         update
     }
 
-    /// Everything known: online first, then by name.
-    pub fn list(&self) -> Vec<Device> {
-        let mut devices: Vec<Device> = self.known.values().map(Known::device).collect();
+    /// Everything known: online first, then by name. `used` gives a
+    /// device's use today and over the period, by hardware address.
+    pub fn list(&self, used: impl Fn(&str) -> (Used, Used)) -> Vec<Device> {
+        let mut devices: Vec<Device> = self
+            .known
+            .values()
+            .map(|known| {
+                let mut device = known.device();
+                (device.today, device.period) = used(&device.mac);
+                device
+            })
+            .collect();
         devices.sort_by(|a, b| {
             b.online
                 .cmp(&a.online)
@@ -376,6 +351,10 @@ mod tests {
 
     const TV: &str = "a8:23:fe:91:0c:5e";
 
+    fn list(registry: &Registry) -> Vec<Device> {
+        registry.list(|_| Default::default())
+    }
+
     #[test]
     fn vendors_come_from_the_registry_file() {
         let vendors = Vendors::parse(
@@ -390,10 +369,10 @@ mod tests {
     #[test]
     fn first_start_is_quiet_then_new_devices_are_announced() {
         let mut registry = Registry::new(Vec::new(), Vendors::default());
-        let update = registry.update(&[host(TV, "lgwebostv", 0)], 100, 2.0, 1, true);
+        let update = registry.update(&[host(TV, "lgwebostv", 0)], 100, 2.0, true);
         assert!(update.joined.is_empty());
         assert_eq!(update.save.len(), 1);
-        assert!(!registry.list()[0].is_new);
+        assert!(!list(&registry)[0].is_new);
 
         let update = registry.update(
             &[
@@ -402,11 +381,10 @@ mod tests {
             ],
             200,
             2.0,
-            1,
             false,
         );
         assert_eq!(update.joined, ["espressif-3fa2"]);
-        let devices = registry.list();
+        let devices = list(&registry);
         let fresh = devices
             .iter()
             .find(|d| d.hostname == "espressif-3fa2")
@@ -415,38 +393,34 @@ mod tests {
     }
 
     #[test]
-    fn totals_become_rates_and_a_daily_sum() {
+    fn totals_become_rates_and_what_each_used() {
         let mut registry = Registry::new(Vec::new(), Vendors::default());
-        registry.update(&[host(TV, "tv", 1_000_000)], 100, 2.0, 1, true);
-        // What was counted before the first look is not today's use.
-        assert_eq!(registry.list()[0].today, 0);
-        registry.update(&[host(TV, "tv", 3_000_000)], 102, 2.0, 1, true);
-        let device = &registry.list()[0];
-        assert_eq!(device.down, 1_000_000.0);
-        assert_eq!(device.today, 2_000_000);
+        let update = registry.update(&[host(TV, "tv", 1_000_000)], 100, 2.0, true);
+        // What was counted before the first look is not news.
+        assert_eq!(update.used, [(TV.to_owned(), Used::default())]);
+        let update = registry.update(&[host(TV, "tv", 3_000_000)], 102, 2.0, true);
+        assert_eq!(list(&registry)[0].down, 1_000_000.0);
+        assert_eq!(update.used[0].1.down, 2_000_000);
         // The rules were reloaded and the counter began again.
-        registry.update(&[host(TV, "tv", 500)], 104, 2.0, 1, true);
-        assert_eq!(registry.list()[0].today, 2_000_500);
-        // A new day starts the sum again.
-        registry.update(&[host(TV, "tv", 500)], 106, 2.0, 2, true);
-        assert_eq!(registry.list()[0].today, 0);
+        let update = registry.update(&[host(TV, "tv", 500)], 104, 2.0, true);
+        assert_eq!(update.used[0].1.down, 500);
     }
 
     #[test]
     fn a_device_that_is_not_observed_is_away_and_keeps_its_name() {
         let mut registry = Registry::new(Vec::new(), Vendors::default());
-        registry.update(&[host(TV, "lgwebostv", 0)], 100, 2.0, 1, true);
+        registry.update(&[host(TV, "lgwebostv", 0)], 100, 2.0, true);
         registry
             .edit(TV, |stored| stored.name = "Living-room TV".into())
             .unwrap();
         assert!(!registry.forget(TV), "an online device is not forgotten");
-        registry.update(&[], 200, 2.0, 1, true);
-        let device = &registry.list()[0];
+        registry.update(&[], 200, 2.0, true);
+        let device = &list(&registry)[0];
         assert!(!device.online && device.named && device.name == "Living-room TV");
         assert_eq!(device.last_seen, 100);
         assert_eq!(device.kind, "tv");
         assert!(registry.forget(TV));
-        assert!(registry.list().is_empty());
+        assert!(list(&registry).is_empty());
     }
 
     #[test]
@@ -457,11 +431,11 @@ mod tests {
         };
         let mut registry = Registry::new(vec![stored], Vendors::default());
         // The counters have been running since long before this start.
-        registry.update(&[host(TV, "tv", 9_000_000_000)], 100, 2.0, 1, false);
-        let device = &registry.list()[0];
-        assert_eq!((device.today, device.down), (0, 0.0));
-        registry.update(&[host(TV, "tv", 9_000_002_000)], 102, 2.0, 1, false);
-        assert_eq!(registry.list()[0].today, 2_000);
+        let update = registry.update(&[host(TV, "tv", 9_000_000_000)], 100, 2.0, false);
+        assert_eq!(update.used[0].1, Used::default());
+        assert_eq!(list(&registry)[0].down, 0.0);
+        let update = registry.update(&[host(TV, "tv", 9_000_002_000)], 102, 2.0, false);
+        assert_eq!(update.used[0].1.down, 2_000);
     }
 
     #[test]
@@ -473,7 +447,7 @@ mod tests {
         };
         let vendors = Vendors::parse("00-1B-A9   (hex)\t\tBrother Industries\n");
         let registry = Registry::new(vec![stored], vendors);
-        let device = &registry.list()[0];
+        let device = &list(&registry)[0];
         assert_eq!(device.name, "10.10.10.50");
         assert_eq!(device.kind, "printer");
         assert_eq!(registry.name_of("unknown"), "unknown");
@@ -482,13 +456,13 @@ mod tests {
     #[test]
     fn learned_hostnames_replace_fallbacks_but_never_manual_names() {
         let mut registry = Registry::new(Vec::new(), Vendors::default());
-        registry.update(&[host(TV, "", 0)], 100, 2.0, 1, true);
-        assert_eq!(registry.list()[0].name, "192.168.1.42");
-        registry.update(&[host(TV, "living-room-tv", 0)], 102, 2.0, 1, true);
-        assert_eq!(registry.list()[0].name, "living-room-tv");
+        registry.update(&[host(TV, "", 0)], 100, 2.0, true);
+        assert_eq!(list(&registry)[0].name, "192.168.1.42");
+        registry.update(&[host(TV, "living-room-tv", 0)], 102, 2.0, true);
+        assert_eq!(list(&registry)[0].name, "living-room-tv");
         registry.edit(TV, |d| d.name = "My TV".into()).unwrap();
-        registry.update(&[host(TV, "new-hostname", 0)], 104, 2.0, 1, true);
-        assert_eq!(registry.list()[0].name, "My TV");
-        assert_eq!(registry.list()[0].hostname, "new-hostname");
+        registry.update(&[host(TV, "new-hostname", 0)], 104, 2.0, true);
+        assert_eq!(list(&registry)[0].name, "My TV");
+        assert_eq!(list(&registry)[0].hostname, "new-hostname");
     }
 }

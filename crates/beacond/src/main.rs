@@ -6,6 +6,7 @@
 //! with a countdown that undoes them unless they are kept.
 
 mod blocklist;
+mod budget;
 mod config_file;
 mod db;
 mod demo;
@@ -17,6 +18,7 @@ mod ops;
 mod render;
 mod stage;
 mod system;
+mod usage;
 mod validate;
 mod watch;
 mod ws;
@@ -55,6 +57,10 @@ pub struct Shared {
     /// Held while the system is being changed, so applies do not overlap.
     pub applying: tokio::sync::Mutex<()>,
     pub registry: Mutex<devices::Registry>,
+    /// What the line and each device used. Taken after `registry` when both are needed.
+    pub usage: Mutex<usage::Usage>,
+    /// The provider's figure for the data budget, while one is in use.
+    pub reading: Mutex<Option<budget::Held>>,
     pub dns: Mutex<dnslog::DnsLog>,
     pub line: Mutex<watch::Line>,
     /// The bedtime set last given to the firewall; `None` forces a resend.
@@ -174,6 +180,7 @@ fn render_to(
     }
     let mut files = vec![
         ("beacon.nft".to_owned(), rendered.nftables),
+        ("meter.nft".to_owned(), rendered.meter),
         ("docker.nft".to_owned(), rendered.docker),
         ("dnsmasq.conf".to_owned(), rendered.dnsmasq),
     ];
@@ -223,6 +230,9 @@ async fn main() {
         Db::open(&data.join("beacon.db"), db::MIGRATIONS).unwrap_or_else(|message| die(message)),
     );
     let stage = stage::Stage::load(&db, args.demo);
+    if args.demo {
+        demo::seed_usage(&db, &stage.applied, chrono::Local::now().date_naive());
+    }
     if let Some(path) = &args.export {
         config_file::write(path, stage.kept()).unwrap_or_else(|message| die(message));
         println!("Exported kept settings to {}.", path.display());
@@ -283,6 +293,7 @@ async fn main() {
 
     let (snapshot, _) = watch_channel::channel(Snapshot::default());
     let (wire, _) = broadcast::channel(256);
+    let reading = budget::load(&db);
     let registry =
         devices::Registry::new(db.devices(), devices::Vendors::load(&data.join("oui.txt")));
     let shared = Arc::new(Shared {
@@ -306,6 +317,8 @@ async fn main() {
         stage: Mutex::new(stage),
         applying: tokio::sync::Mutex::new(()),
         registry: Mutex::new(registry),
+        usage: Mutex::default(),
+        reading: Mutex::new(reading),
         dns: Mutex::default(),
         line: Mutex::default(),
         asleep_sent: Mutex::new(None),

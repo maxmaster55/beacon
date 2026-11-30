@@ -7,8 +7,8 @@ Usage, from the project root, after `cargo build -p beacond` and
     python3 scripts/check-net-server.py [--beacond PATH]
 
 Covers login, the draft, apply with its countdown, keep, the automatic
-undo, what survives a restart, and that the VPN key never leaves the
-server. Needs only python3.
+undo, the data budget and the provider's figure, what survives a restart,
+and that the VPN key never leaves the server. Needs only python3.
 """
 
 import argparse
@@ -28,6 +28,7 @@ import checklib as base  # noqa: E402
 Socket, request, free_port, check, PASSWORD = base.Socket, base.request, base.free_port, base.check, base.PASSWORD
 
 TV = "a8:23:fe:91:0c:5e"
+GB = 1 << 30
 
 
 def staged(ws, want=lambda s: True, timeout=10.0):
@@ -39,7 +40,13 @@ def set_draft(ws, config):
     ws.send({"type": "set_draft", "config": config})
 
 
-def run(port):
+def budget(ws, want, timeout=10.0):
+    """The data budget of the first snapshot for which `want` is true."""
+    snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"] and want(m["budget"]), timeout)
+    return snap and snap["budget"]
+
+
+def run(port, data):
     check("the socket refuses anyone not logged in", Socket(port, None).status == 401)
     status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
     cookie = (set_cookie or "").split(";")[0]
@@ -51,7 +58,7 @@ def run(port):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 1
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 2
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -61,6 +68,33 @@ def run(port):
     snap = ws.wait(lambda m: m["type"] == "snapshot" and m["internet"]["down"] > 0 and m["internet"]["latency_ms"], 15)
     check("traffic and latency are measured", snap is not None)
     check("interfaces have their roles", snap and {l["name"]: l["role"] for l in snap["links"]}.get("enp1s0") == "internet")
+
+    # ---- The data budget ----------------------------------------------------
+    tv = next((d for d in snap["devices"] if d["mac"] == TV), {}) if snap else {}
+    check("each device's use today and this period is counted both ways",
+          tv.get("today", {}).get("down", 0) > 0 and tv.get("period", {}).get("down", 0) >= tv["today"]["down"]
+          and tv["period"]["up"] > 0, tv)
+    status = snap and snap["budget"]
+    check("the budget counts the line over the period, without a figure from the provider",
+          status and status["allowance"] == 250 * GB and status["used"] == snap["internet"]["period_down"]
+          + snap["internet"]["period_up"] and status["renews"] > status["period_start"] and status["reading"] is None,
+          status)
+    ws.send({"type": "set_reading", "reading": {"remaining": 200 * GB, "total": 300 * GB, "renews_on": "", "taken_at": 0}})
+    check("the provider's figure is taken", "in use" in (ws.of("notice") or {}).get("text", ""))
+    status = budget(ws, lambda b: b["reading"])
+    check("and the budget follows it from then on", status and status["allowance"] == 300 * GB
+          and 0 <= status["used"] - 100 * GB < GB and status["reading"]["taken_at"] > 0, status)
+    ws.send({"type": "set_reading", "reading": {"remaining": 301 * GB, "total": 300 * GB}})
+    error = ws.of("error")
+    check("a figure that makes no sense is refused with the reason", error and "cannot be more" in error["text"], error)
+    staged(ws)
+    reading = {"remaining": 50 * GB, "total": 150 * GB, "renews_on": "", "taken_at": int(time.time()) - 3600}
+    path = os.path.join(data, "demo", "quota-reading.json")
+    with open(path + ".new", "w") as f:
+        json.dump(reading, f)
+    os.replace(path + ".new", path)
+    status = budget(ws, lambda b: b["allowance"] == 150 * GB)
+    check("a figure left in the data folder is picked up", status and status["reading"] == reading, status)
 
     first = staged(ws)
     config = first["draft"]
@@ -170,10 +204,10 @@ def run(port):
     check("loading the export makes it the draft", back is not None)
     ws.send({"type": "import", "json": "{not json"})
     check("something that is not settings is refused", "not Beacon settings" in (ws.of("error") or {}).get("text", ""))
-    return cookie
+    return cookie, ws.wait(lambda m: m["type"] == "snapshot", 4)
 
 
-def after_restart(port, cookie):
+def after_restart(port, cookie, before):
     ws = Socket(port, cookie)
     check("the session survives a restart", ws.status == 101, ws.status)
     now = staged(ws)
@@ -182,6 +216,12 @@ def after_restart(port, cookie):
     check("device names survive a restart", snap is not None)
     ws.send({"type": "revisions"})
     check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 1)
+    snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"], 8)
+    # What was counted since the last save, at most half a minute, is lost.
+    check("the period's use and the provider's figure survive a restart",
+          snap and snap["budget"]["reading"] == before["budget"]["reading"]
+          and snap["internet"]["period_down"] >= 0.95 * before["internet"]["period_down"],
+          snap and (snap["internet"]["period_down"], before["internet"]["period_down"]))
 
 
 def main():
@@ -203,12 +243,12 @@ def main():
         server = subprocess.Popen(command, stderr=log, env=env)
         try:
             time.sleep(0.8)
-            cookie = run(port)
+            cookie, before = run(port, os.path.join(tmp, "data"))
             server.terminate()
             server.wait()
             server = subprocess.Popen(command, stderr=log, env=env)
             time.sleep(0.8)
-            after_restart(port, cookie)
+            after_restart(port, cookie, before)
         finally:
             server.terminate()
             server.wait()

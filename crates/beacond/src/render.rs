@@ -16,6 +16,10 @@ use beacon_proto::net::{
 use crate::validate::{guest_net, lan_net, protos, Net};
 
 pub const TABLE: &str = "beacon";
+/// The bridge table that counts each device's downloads. It is loaded on
+/// its own, after the main table, so that a kernel refusing it costs the
+/// count and never the firewall.
+pub const METER_TABLE: &str = "beacon_meter";
 /// The second access point's interface, for guests.
 pub const GUEST_AP: &str = "wl-guest";
 pub const PPP_IFACE: &str = "ppp0";
@@ -26,6 +30,8 @@ const HEADER: &str =
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rendered {
     pub nftables: String,
+    /// The per-device download meter, `table bridge beacon_meter`.
+    pub meter: String,
     /// Rules that let home traffic past Docker's own forwarding policy.
     /// Loaded only on machines where Docker's chain exists.
     pub docker: String,
@@ -58,6 +64,35 @@ pub fn guest_on(config: &Config) -> bool {
     config.wifi.enabled && config.wifi.guest.enabled
 }
 
+/// The bridges home devices are on.
+fn home_bridges(config: &Config) -> String {
+    let mut bridges = format!("\"{LAN_BRIDGE}\"");
+    if guest_on(config) {
+        write!(bridges, ", \"{GUEST_BRIDGE}\"").unwrap();
+    }
+    bridges
+}
+
+/// Matches what the router sends to the internet. In a shared subnet the
+/// internet is reached through the home bridge, so the home network's own
+/// addresses are what tell the two apart.
+fn outward(config: &Config) -> String {
+    let wan = wan_dev(config);
+    match config.wan.mode {
+        WanMode::Shared => format!("oifname \"{wan}\" ip daddr != {}", lan_net(config).cidr()),
+        _ => format!("oifname \"{wan}\""),
+    }
+}
+
+/// Matches what reaches the router from the internet; see [`outward`].
+fn inward(config: &Config) -> String {
+    let wan = wan_dev(config);
+    match config.wan.mode {
+        WanMode::Shared => format!("iifname \"{wan}\" ip saddr != {}", lan_net(config).cidr()),
+        _ => format!("iifname \"{wan}\""),
+    }
+}
+
 fn zone_dev(config: &Config, zone: Zone) -> Option<&str> {
     match zone {
         Zone::Home => Some(LAN_BRIDGE),
@@ -83,6 +118,7 @@ pub fn all(config: &Config, run: &Path) -> Rendered {
     }
     Rendered {
         nftables: nftables(config),
+        meter: meter(config),
         docker: docker(config),
         networkd: networkd(config),
         dnsmasq: dnsmasq(config, run),
@@ -130,7 +166,6 @@ fn user_rule(config: &Config, rule: &Rule) -> Option<String> {
 
 pub fn nftables(config: &Config) -> String {
     let wan = wan_dev(config);
-    let lan = lan_net(config).cidr();
     let guest = guest_on(config);
     let vpn = config.vpn.enabled;
     let mut out = String::from(HEADER);
@@ -155,25 +190,34 @@ pub fn nftables(config: &Config) -> String {
     out.push_str("\t}\n\n");
     out.push_str("\t# Devices in their bedtime. Beacon fills this by the clock.\n");
     out.push_str("\tset asleep {\n\t\ttype ether_addr\n\t}\n\n");
-    for name in ["acct_down", "acct_up"] {
-        writeln!(
-            out,
-            "\tset {name} {{\n\t\ttype ipv4_addr\n\t\tsize 4096\n\t\tflags dynamic\n\t}}\n"
-        )
-        .unwrap();
-    }
+    // Uploads per device, by hardware address, so a device that changes its
+    // address keeps its count. An element idle for a day is dropped.
+    out.push_str("\tset acct_up {\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1d\n\t}\n\n");
     out.push_str("\tcounter wan_dropped {\n\t}\n\n");
-
-    // Per-device traffic, counted before anything is decided.
-    out.push_str("\tchain account {\n\t\ttype filter hook forward priority -10; policy accept;\n");
+    // The whole line, both ways: devices, the router itself, its containers
+    // and anything it carries for a VPN. Counted before anything is decided.
+    out.push_str("\tcounter line_down {\n\t}\n\n\tcounter line_up {\n\t}\n\n");
     writeln!(
         out,
-        "\t\tiifname \"{wan}\" ip daddr {lan} update @acct_down {{ ip daddr counter }}"
+        "\tchain line_in {{\n\t\ttype filter hook prerouting priority -10; policy accept;\n\t\t{} counter name line_down\n\t}}\n",
+        inward(config)
     )
     .unwrap();
     writeln!(
         out,
-        "\t\toifname \"{wan}\" ip saddr {lan} update @acct_up {{ ip saddr counter }}"
+        "\tchain line_out {{\n\t\ttype filter hook postrouting priority -10; policy accept;\n\t\t{} counter name line_up\n\t}}\n",
+        outward(config)
+    )
+    .unwrap();
+
+    // Per-device uploads, counted before anything is decided. Downloads are
+    // counted in `meter`, where the device's hardware address is known.
+    out.push_str("\tchain account {\n\t\ttype filter hook forward priority -10; policy accept;\n");
+    writeln!(
+        out,
+        "\t\tiifname {{ {} }} {} update @acct_up {{ ether saddr counter }}",
+        home_bridges(config),
+        outward(config)
     )
     .unwrap();
     out.push_str("\t}\n\n");
@@ -320,6 +364,52 @@ pub fn nftables(config: &Config) -> String {
         "\t\tmeta nfproto ipv4 oifname \"{wan}\" masquerade\n\t}}\n}}"
     )
     .unwrap();
+    out
+}
+
+/// Counts each home device's downloads by hardware address.
+///
+/// The bridge output hook sees only frames the router's own IP stack sends
+/// into a home bridge, which is everything it routes there. Frames bridged
+/// from one home device to another never pass it, and what the router
+/// itself sends (DNS, DHCP, this page) comes from a home address and is
+/// left out. Nothing here drops or changes a frame.
+pub fn meter(config: &Config) -> String {
+    let mut homes = vec![lan_net(config).cidr()];
+    if guest_on(config) {
+        homes.push(guest_net(config).cidr());
+    }
+    let mut out = String::from(HEADER);
+    writeln!(
+        out,
+        "table bridge {METER_TABLE}\ndelete table bridge {METER_TABLE}\n\ntable bridge {METER_TABLE} {{"
+    )
+    .unwrap();
+    out.push_str("\tset acct_down {\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1d\n\t}\n\n");
+    out.push_str("\tchain down {\n\t\ttype filter hook output priority 0; policy accept;\n");
+    writeln!(
+        out,
+        "\t\tmeta obrname != {{ {} }} return",
+        home_bridges(config)
+    )
+    .unwrap();
+    // Broadcast and multicast are for no device in particular.
+    out.push_str("\t\tether daddr & 01:00:00:00:00:00 == 01:00:00:00:00:00 return\n");
+    writeln!(
+        out,
+        "\t\tether type ip ip saddr != {{ {} }} jump from_outside",
+        homes.join(", ")
+    )
+    .unwrap();
+    // A shared subnet carries no IPv6 of Beacon's. Elsewhere, what the
+    // router itself sends from a global IPv6 address (DNS answers, for one)
+    // counts as a download too; it is small.
+    if config.wan.ipv6 && config.wan.mode != WanMode::Shared {
+        out.push_str("\t\tether type ip6 ip6 saddr != fe80::/10 jump from_outside\n");
+    }
+    out.push_str(
+        "\t}\n\n\tchain from_outside {\n\t\tupdate @acct_down { ether daddr counter }\n\t}\n}\n",
+    );
     out
 }
 
@@ -942,6 +1032,45 @@ mod tests {
     }
 
     #[test]
+    fn use_is_counted_per_device_by_hardware_address_and_for_the_whole_line() {
+        let text = nftables(&router());
+        assert!(text.contains("set acct_up {\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1d\n\t}"));
+        assert!(text.contains(
+            "iifname { \"br-lan\" } oifname \"enp1s0\" update @acct_up { ether saddr counter }"
+        ));
+        // Downloads have a table of their own.
+        assert!(!text.contains("acct_down"));
+        assert!(text.contains("type filter hook prerouting priority -10; policy accept;\n\t\tiifname \"enp1s0\" counter name line_down\n"));
+        assert!(text.contains("type filter hook postrouting priority -10; policy accept;\n\t\toifname \"enp1s0\" counter name line_up\n"));
+
+        let bridge = meter(&router());
+        assert!(bridge.starts_with(HEADER));
+        assert!(bridge.contains("table bridge beacon_meter\ndelete table bridge beacon_meter\n"));
+        assert!(bridge.contains("type filter hook output priority 0; policy accept;"));
+        assert!(bridge.contains("meta obrname != { \"br-lan\" } return"));
+        assert!(bridge.contains("ether type ip ip saddr != { 192.168.1.0/24 } jump from_outside"));
+        assert!(bridge.contains("ether type ip6 ip6 saddr != fe80::/10 jump from_outside"));
+        assert!(bridge.contains("update @acct_down { ether daddr counter }"));
+        assert_eq!(bridge.matches('{').count(), bridge.matches('}').count());
+        // Counting never decides anything.
+        for word in ["drop", "reject", "limit"] {
+            assert!(!bridge.contains(word), "{word}");
+        }
+
+        // Guests are devices too; without IPv6 there is nothing to count there.
+        let mut config = full();
+        config.wan.ipv6 = false;
+        let text = nftables(&config);
+        assert!(text
+            .contains("iifname { \"br-lan\", \"br-guest\" } oifname \"enp1s0\" update @acct_up"));
+        let bridge = meter(&config);
+        assert!(bridge.contains("meta obrname != { \"br-lan\", \"br-guest\" } return"));
+        assert!(bridge.contains("ip saddr != { 192.168.1.0/24, 192.168.9.0/24 } jump from_outside"));
+        assert!(!bridge.contains("ip6"));
+        assert_eq!(all(&config, Path::new("/r")).meter, bridge);
+    }
+
+    #[test]
     fn pppoe_moves_the_internet_to_ppp0() {
         let mut config = router();
         config.wan.mode = WanMode::Pppoe;
@@ -1086,6 +1215,16 @@ mod tests {
         let nft = nftables(&config);
         assert!(!nft.contains("iifname \"br-lan\" jump from_internet"));
         assert!(nft.contains("oifname \"br-lan\" masquerade"));
+        // One bridge carries both sides: the home subnet tells them apart.
+        assert!(nft.contains("iifname \"br-lan\" ip saddr != 10.10.10.0/24 counter name line_down"));
+        assert!(nft.contains("oifname \"br-lan\" ip daddr != 10.10.10.0/24 counter name line_up"));
+        assert!(nft.contains(
+            "iifname { \"br-lan\" } oifname \"br-lan\" ip daddr != 10.10.10.0/24 update @acct_up { ether saddr counter }"
+        ));
+        let bridge = meter(&config);
+        assert!(bridge.contains("ether type ip ip saddr != { 10.10.10.0/24 } jump from_outside"));
+        config.wan.ipv6 = true;
+        assert!(!meter(&config).contains("ip6"));
         assert!(bridge_nat(&router(), "52:78:c1:5b:23:96").is_empty());
         let br = bridge_nat(&config, "52:78:c1:5b:23:96");
         assert!(br.contains("table bridge beacon"));

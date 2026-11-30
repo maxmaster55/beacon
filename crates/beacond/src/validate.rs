@@ -542,6 +542,16 @@ pub fn check(mut config: Config) -> Result<Config, String> {
             );
         }
     }
+    let budget = &config.budget;
+    if budget.enabled && !(1..=100_000).contains(&budget.allowance_gb) {
+        return Err("Data budget: enter the allowance in GB, from 1 to 100,000.".into());
+    }
+    if !(1..=31).contains(&budget.reset_day) {
+        return Err("Data budget: the renewal day is a day of the month, 1 to 31.".into());
+    }
+    if !(1..=100).contains(&budget.warn_percent) {
+        return Err("Data budget: warn at a share from 1 to 100%.".into());
+    }
     for route in &mut config.routes {
         route.dest = route.dest.trim().to_owned();
         let net = Net::parse(&route.dest).ok_or_else(|| {
@@ -847,6 +857,21 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
     d.text("Name on the internet", &a.hostname, &b.hostname);
     d.secret("Update address for the name", &a.url, &b.url);
 
+    let (a, b) = (&old.budget, &new.budget);
+    d.switch("Data budget", a.enabled, b.enabled);
+    d.value("Data allowance in GB", &a.allowance_gb, &b.allowance_gb);
+    d.value("Day the data allowance renews", &a.reset_day, &b.reset_day);
+    d.value(
+        "Data budget warning at percent",
+        &a.warn_percent,
+        &b.warn_percent,
+    );
+    d.switch(
+        "Warning when a day uses more than its share",
+        a.pace,
+        b.pace,
+    );
+
     d.list(
         "Route",
         &old.routes,
@@ -1008,6 +1033,32 @@ mod tests {
     }
 
     #[test]
+    fn a_data_budget_needs_an_allowance_and_a_day_of_the_month() {
+        let mut config = sample();
+        config.budget.enabled = true;
+        assert!(check(config.clone()).unwrap_err().contains("allowance"));
+        config.budget.allowance_gb = 150;
+        check(config.clone()).unwrap();
+        config.budget.allowance_gb = 100_001;
+        assert!(check(config.clone()).is_err());
+        config.budget.allowance_gb = 150;
+        for day in [0, 32] {
+            let mut config = config.clone();
+            config.budget.reset_day = day;
+            assert!(check(config).unwrap_err().contains("renewal day"), "{day}");
+        }
+        for percent in [0, 101] {
+            let mut config = config.clone();
+            config.budget.warn_percent = percent;
+            assert!(check(config).unwrap_err().contains("warn"), "{percent}");
+        }
+        // Off, it needs no allowance; the renewal day still sets the period.
+        let mut config = sample();
+        config.budget.reset_day = 31;
+        check(config).unwrap();
+    }
+
+    #[test]
     fn device_rules_are_tidied() {
         let mut config = sample();
         config.rule_mut("AA-BB-CC-00-11-22").blocked = true;
@@ -1062,6 +1113,11 @@ mod tests {
             name: "Jellyfin".into(),
             ..Forward::default()
         });
+        new.budget.enabled = true;
+        new.budget.allowance_gb = 150;
+        new.budget.reset_day = 17;
+        new.budget.warn_percent = 90;
+        new.budget.pace = false;
         let lines = changes(&old, &new, &|_| "Door camera".to_owned());
         assert_eq!(
             lines,
@@ -1069,6 +1125,11 @@ mod tests {
                 "Packet size: 1500 to 1492",
                 "Wi-Fi password changed",
                 "Port forward added: Jellyfin",
+                "Data budget switched on",
+                "Data allowance in GB: 0 to 150",
+                "Day the data allowance renews: 1 to 17",
+                "Data budget warning at percent: 80 to 90",
+                "Warning when a day uses more than its share switched off",
                 "Door camera: internet blocked",
             ]
         );

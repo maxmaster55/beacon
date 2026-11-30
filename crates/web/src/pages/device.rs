@@ -42,7 +42,7 @@ pub fn DevicePage(#[prop(into)] mac: Signal<String>) -> impl IntoView {
     };
     let (down, down_unit) = split(|d| fmt::rate(d.down));
     let (up, up_unit) = split(|d| fmt::rate(d.up));
-    let (today, today_unit) = split(|d| fmt::size(d.today));
+    let (today, today_unit) = split(|d| fmt::size(d.today.total()));
 
     let rename = move |_| {
         let mac = mac.get_untracked();

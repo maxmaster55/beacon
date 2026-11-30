@@ -5,11 +5,16 @@
 use std::sync::Mutex;
 
 use beacon_proto::net::{
-    Action, Config, Forward, Link, Medium, Peer, Proto, Record, Rule, Zone, LAN_BRIDGE, VPN_IFACE,
+    Action, Config, Forward, Link, Medium, Peer, Proto, Record, Rule, Used, Zone, LAN_BRIDGE,
+    VPN_IFACE,
 };
+use chrono::{Datelike, NaiveDate};
 
+use crate::budget;
+use crate::db::{Db, Store};
 use crate::keys;
 use crate::observe::{Host, Observed, PeerSeen};
+use crate::usage::{day_key, LINE};
 
 /// Seconds between two observations; traffic is simulated for that long.
 const STEP_SECS: f64 = 2.0;
@@ -74,107 +79,112 @@ fn sim(
     }
 }
 
+/// The pretend devices.
+fn sims() -> Vec<Sim> {
+    let mut sims = vec![
+        sim(
+            "a8:23:fe:91:0c:5e",
+            "192.168.1.42",
+            "lgwebostv",
+            "LG Electronics",
+            Medium::Wifi5,
+            38.0,
+            0,
+        ),
+        sim(
+            "54:e1:ad:7c:22:10",
+            "192.168.1.20",
+            "thinkpad",
+            "Lenovo",
+            Medium::Cable,
+            14.0,
+            0,
+        ),
+        sim(
+            "d4:5d:64:1a:90:10",
+            "192.168.1.10",
+            "homeserver",
+            "ASUSTek Computer",
+            Medium::Cable,
+            9.0,
+            0,
+        ),
+        sim(
+            "3c:28:6d:12:9f:01",
+            "192.168.1.61",
+            "Pixel-9",
+            "Google",
+            Medium::Wifi5,
+            3.0,
+            0,
+        ),
+        sim(
+            "44:17:93:5a:be:80",
+            "192.168.1.80",
+            "doorcam",
+            "Hangzhou Hikvision",
+            Medium::Wifi2,
+            1.5,
+            0,
+        ),
+        sim(
+            "00:1b:a9:44:07:30",
+            "192.168.1.30",
+            "BRN001BA9440730",
+            "Brother Industries",
+            Medium::Cable,
+            0.01,
+            0,
+        ),
+        sim(
+            "48:b0:2d:66:31:77",
+            "192.168.1.77",
+            "kitchen-speaker",
+            "Sonos",
+            Medium::Wifi2,
+            0.4,
+            0,
+        ),
+        sim(
+            "f0:18:98:0a:55:c2",
+            "192.168.1.63",
+            "iPad",
+            "Apple",
+            Medium::Wifi5,
+            0.0,
+            0,
+        ),
+        sim(
+            "98:b6:e9:21:d0:4f",
+            "192.168.1.64",
+            "Switch",
+            "Nintendo",
+            Medium::Wifi5,
+            0.0,
+            0,
+        ),
+        // Arrives a little after start, to show what a new device looks like.
+        sim(
+            "24:6f:28:3f:a2:c8",
+            "192.168.1.93",
+            "espressif-3fa2",
+            "Espressif",
+            Medium::Wifi2,
+            0.05,
+            12,
+        ),
+    ];
+    sims[7].away = true;
+    sims[8].away = true;
+    sims
+}
+
 impl Demo {
     pub fn new() -> Demo {
-        let mut sims = vec![
-            sim(
-                "a8:23:fe:91:0c:5e",
-                "192.168.1.42",
-                "lgwebostv",
-                "LG Electronics",
-                Medium::Wifi5,
-                38.0,
-                0,
-            ),
-            sim(
-                "54:e1:ad:7c:22:10",
-                "192.168.1.20",
-                "thinkpad",
-                "Lenovo",
-                Medium::Cable,
-                14.0,
-                0,
-            ),
-            sim(
-                "d4:5d:64:1a:90:10",
-                "192.168.1.10",
-                "homeserver",
-                "ASUSTek Computer",
-                Medium::Cable,
-                9.0,
-                0,
-            ),
-            sim(
-                "3c:28:6d:12:9f:01",
-                "192.168.1.61",
-                "Pixel-9",
-                "Google",
-                Medium::Wifi5,
-                3.0,
-                0,
-            ),
-            sim(
-                "44:17:93:5a:be:80",
-                "192.168.1.80",
-                "doorcam",
-                "Hangzhou Hikvision",
-                Medium::Wifi2,
-                1.5,
-                0,
-            ),
-            sim(
-                "00:1b:a9:44:07:30",
-                "192.168.1.30",
-                "BRN001BA9440730",
-                "Brother Industries",
-                Medium::Cable,
-                0.01,
-                0,
-            ),
-            sim(
-                "48:b0:2d:66:31:77",
-                "192.168.1.77",
-                "kitchen-speaker",
-                "Sonos",
-                Medium::Wifi2,
-                0.4,
-                0,
-            ),
-            sim(
-                "f0:18:98:0a:55:c2",
-                "192.168.1.63",
-                "iPad",
-                "Apple",
-                Medium::Wifi5,
-                0.0,
-                0,
-            ),
-            sim(
-                "98:b6:e9:21:d0:4f",
-                "192.168.1.64",
-                "Switch",
-                "Nintendo",
-                Medium::Wifi5,
-                0.0,
-                0,
-            ),
-            // Arrives a little after start, to show what a new device looks like.
-            sim(
-                "24:6f:28:3f:a2:c8",
-                "192.168.1.93",
-                "espressif-3fa2",
-                "Espressif",
-                Medium::Wifi2,
-                0.05,
-                12,
-            ),
-        ];
-        sims[7].away = true;
-        sims[8].away = true;
         Demo {
             state: Mutex::new(State {
                 tick: 0,
-                sims,
+                sims: sims(),
                 wan_rx: 0,
                 wan_tx: 0,
                 dropped: 290,
@@ -279,6 +289,8 @@ impl Demo {
             hosts,
             wan_rx: state.wan_rx,
             wan_tx: state.wan_tx,
+            line_counted: true,
+            metered: true,
             connections: 1100 + (noise(tick, 7) * 300.0) as u64,
             dropped: state.dropped,
             peers,
@@ -296,6 +308,34 @@ impl Demo {
     pub fn ping(&self) -> Option<f32> {
         let tick = self.state.lock().unwrap().tick;
         Some(10.5 + (noise(tick, 3) * 4.0) as f32)
+    }
+}
+
+/// Fills an empty usage history with the period so far, so the data budget
+/// has something to show: each device busy for about ten minutes a day.
+pub fn seed_usage(db: &Db, config: &Config, today: NaiveDate) {
+    const BUSY_SECS: f64 = 600.0;
+    /// The router itself: blocklists, updates, the VPN.
+    const ROUTER: Used = Used {
+        down: 300 << 20,
+        up: 60 << 20,
+    };
+    if !db.usage_between(0, u32::MAX).is_empty() {
+        return;
+    }
+    let start = budget::period(config.budget.reset_day, None, today).start;
+    for day in start.iter_days().take_while(|day| *day < today) {
+        let mut line = ROUTER;
+        for (index, sim) in sims().iter().enumerate() {
+            let busy = BUSY_SECS * (0.6 + 0.8 * noise(day.ordinal().into(), index as u64));
+            let down = (sim.rate * busy) as u64;
+            let used = Used { down, up: down / 8 };
+            if used != Used::default() {
+                db.save_usage(day_key(day), &sim.host.mac, used);
+                line += used;
+            }
+        }
+        db.save_usage(day_key(day), LINE, line);
     }
 }
 
@@ -370,6 +410,8 @@ pub fn sample_config() -> Config {
             enabled: true,
         },
     ];
+    config.budget.enabled = true;
+    config.budget.allowance_gb = 250;
     config.rule_mut("d4:5d:64:1a:90:10").fixed_ip = "192.168.1.10".into();
     config.rule_mut("a8:23:fe:91:0c:5e").fixed_ip = "192.168.1.42".into();
     crate::validate::check(config).expect("the sample settings are valid")
@@ -383,6 +425,28 @@ mod tests {
     fn the_sample_configuration_is_valid() {
         let config = sample_config();
         assert_eq!(crate::validate::check(config.clone()).unwrap(), config);
+    }
+
+    #[test]
+    fn the_period_so_far_is_seeded_once() {
+        let db = Db::in_memory(crate::db::MIGRATIONS);
+        let config = sample_config();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        seed_usage(&db, &config, today);
+        let seeded = db.usage_between(20261101, 20261130);
+        let line = seeded[LINE].total();
+        let devices: u64 = seeded
+            .iter()
+            .filter(|(who, _)| *who != LINE)
+            .map(|(_, used)| used.total())
+            .sum();
+        assert!(line > devices && devices > 0);
+        // Most of the allowance, not all of it.
+        assert!((100 << 30..250 << 30).contains(&line), "{line}");
+        // Nothing for today, which the demo counts live, and nothing twice.
+        assert!(db.usage_between(20261130, 20261201).is_empty());
+        seed_usage(&db, &config, today);
+        assert_eq!(db.usage_between(20261101, 20261130)[LINE].total(), line);
     }
 
     #[test]

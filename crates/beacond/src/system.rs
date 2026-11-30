@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 use crate::demo::Demo;
 use crate::observe::{self, Host, Observed};
-use crate::render::{self, Rendered, TABLE};
+use crate::render::{self, Rendered, METER_TABLE, TABLE};
 
 /// Where systemd-networkd reads units that last until the next boot. Using
 /// it means removing Beacon and rebooting gives the machine back untouched.
@@ -279,17 +279,33 @@ impl Real {
                 .filter(|speed| *speed > 0)
                 .map(|speed| speed as u32);
         }
-        let counter = |dev: &str, name: &str| {
-            std::fs::read_to_string(format!("/sys/class/net/{dev}/statistics/{name}"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)
+        // The line as Beacon's rules count it. The port's own counters are
+        // only a stand-in while they are not loaded: in a shared subnet the
+        // internet port is the home bridge, which sees both sides.
+        let counters = if self.root {
+            output("nft", &["-j", "list", "counters", "table", "inet", TABLE])
+                .await
+                .map(|json| observe::parse_counters(&json))
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
         };
-        let wan = render::wan_dev(config);
-        if !wan.is_empty() {
-            seen.wan_rx = counter(wan, "rx_bytes");
-            seen.wan_tx = counter(wan, "tx_bytes");
+        if let (Some(down), Some(up)) = (counters.get("line_down"), counters.get("line_up")) {
+            (seen.wan_rx, seen.wan_tx, seen.line_counted) = (down.1, up.1, true);
+        } else {
+            let counter = |dev: &str, name: &str| {
+                std::fs::read_to_string(format!("/sys/class/net/{dev}/statistics/{name}"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let wan = render::wan_dev(config);
+            if !wan.is_empty() {
+                seen.wan_rx = counter(wan, "rx_bytes");
+                seen.wan_tx = counter(wan, "tx_bytes");
+            }
         }
+        seen.dropped = counters.get("wan_dropped").map_or(0, |c| c.0);
         seen.connections = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -327,22 +343,18 @@ impl Real {
         };
         let (mut down, mut up) = (HashMap::new(), HashMap::new());
         if self.root {
-            if let Ok(json) =
-                output("nft", &["-j", "list", "set", "inet", TABLE, "acct_down"]).await
+            if let Ok(json) = output(
+                "nft",
+                &["-j", "list", "set", "bridge", METER_TABLE, "acct_down"],
+            )
+            .await
             {
                 down = observe::parse_acct(&json);
+                seen.metered = true;
             }
             if let Ok(json) = output("nft", &["-j", "list", "set", "inet", TABLE, "acct_up"]).await
             {
                 up = observe::parse_acct(&json);
-            }
-            if let Ok(json) = output(
-                "nft",
-                &["-j", "list", "counter", "inet", TABLE, "wan_dropped"],
-            )
-            .await
-            {
-                seen.dropped = observe::parse_counter(&json);
             }
             if config.vpn.enabled {
                 if let Ok(text) = output("wg", &["show", VPN_IFACE, "dump"]).await {
@@ -388,8 +400,8 @@ impl Real {
             hosts.insert(
                 n.mac.clone(),
                 Host {
-                    down_total: down.get(&n.ip).copied().unwrap_or(0),
-                    up_total: up.get(&n.ip).copied().unwrap_or(0),
+                    down_total: down.get(&n.mac).copied().unwrap_or(0),
+                    up_total: up.get(&n.mac).copied().unwrap_or(0),
                     medium,
                     signal: station.copied().flatten(),
                     online: n.present,
@@ -473,6 +485,7 @@ impl Real {
             // Not a router (any more): take our rules and programs away.
             let _ = output("nft", &["delete", "table", "inet", TABLE]).await;
             let _ = output("nft", &["delete", "table", "bridge", TABLE]).await;
+            let _ = output("nft", &["delete", "table", "bridge", METER_TABLE]).await;
             let mut children = self.children.lock().await;
             let Children {
                 dnsmasq,
@@ -509,10 +522,22 @@ impl Real {
         // Check first: a file that does not parse must not half-load.
         output("nft", &["-c", "-f", &rules]).await?;
         output("nft", &["-f", &rules]).await?;
+        log.push(format!("nft -f {rules}"));
+        // Counting must never take the firewall down: a meter the kernel
+        // refuses is logged, and the count says it is missing.
+        let meter = self.run.join("meter.nft");
+        let loaded = match write(&meter, &rendered.meter, false) {
+            Ok(()) => output("nft", &["-f", &meter.to_string_lossy()]).await,
+            Err(message) => Err(message),
+        };
+        match loaded {
+            Ok(_) => log.push(format!("nft -f {}", meter.display())),
+            Err(message) => beacon_kit::log!("the download meter was not loaded: {message}"),
+        }
         if config.wan.mode == beacon_proto::net::WanMode::Shared {
             // `table bridge` / `meta ibrname` can autoload `br_netfilter`; disable
-            // bridge-nf-call-* again after loading rules so L2 bridged traffic
-            // never hits `table inet beacon` or conntrack.
+            // bridge-nf-call-* again after loading both tables so L2 bridged
+            // traffic never hits `table inet beacon` or conntrack.
             for knob in [
                 "net/bridge/bridge-nf-call-iptables",
                 "net/bridge/bridge-nf-call-ip6tables",
@@ -523,7 +548,6 @@ impl Real {
         } else {
             let _ = output("nft", &["delete", "table", "bridge", TABLE]).await;
         }
-        log.push(format!("nft -f {rules}"));
         if output("nft", &["list", "chain", "ip", "filter", "DOCKER-USER"])
             .await
             .is_ok()
