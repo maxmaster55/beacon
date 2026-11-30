@@ -176,6 +176,21 @@ PROBE = r"""
       await rep("it is removed once it has faded", !gone.isConnected);
       await rep("the rows under it then close up smoothly", Math.abs(top(under) - goneTop) < 2 && closing.some(y => between(y, underTop, goneTop)), JSON.stringify(closing));
 
+      // The data budget's bar follows the figure with a spring, and only a spring.
+      const fill = () => $("#budget-widget-bar");
+      const scale = () => parseFloat(/scaleX\(([\d.]+)\)/.exec(fill().style.transform)[1]);
+      snapshot.budget.used = Math.round(snapshot.budget.allowance * 0.2);
+      inject();
+      await wait(1200);
+      const budgetFrom = scale();
+      snapshot.budget.used = Math.round(snapshot.budget.allowance * 0.7);
+      inject();
+      const filling = await sample(700, scale);
+      await wait(800);
+      await rep("the data budget bar travels to the new figure", Math.abs(budgetFrom - 0.2) < 0.01 && Math.abs(scale() - 0.7) < 0.01
+        && filling.some(v => v > budgetFrom + 0.05 && v < 0.65), JSON.stringify(filling));
+      await rep("the data budget bar has no CSS transition of its own", getComputedStyle(fill()).transitionDuration === "0s", getComputedStyle(fill()).transitionDuration);
+
       // Widgets: a moved widget slides to its new place and stays visible.
       $$("button").find(button => /^Widgets \(/.test(button.textContent.trim())).click();
       await wait(900);
@@ -351,7 +366,8 @@ PROBE = r"""
 
     // Settings: a bound field, a choice, a toggle.
     await go("settings/internet");
-    await rep("the rail marks Internet", $('.rail .nav[data-nav="internet"]').classList.contains("on"));
+    await rep("the rail marks Settings and the list marks Internet", $('.rail .nav[data-nav="settings"]').classList.contains("on")
+      && $('#subnav a[href="#settings/internet"]').getAttribute("aria-current") === "page");
     const mtu = $('[data-path="wan.mtu"]');
     await rep("settings show the draft's values", mtu && mtu.value === "1500" && $('[data-path="wan.iface"]').value === "enp1s0", mtu && mtu.value);
     type(mtu, "1492");
@@ -420,6 +436,36 @@ PROBE = r"""
     await rep("and the reason is in the activity", await until(() => /Nobody pressed Keep/.test(document.body.textContent)), $("#toast-text").textContent);
     $('[data-act="discard"]').click();
     await wait(300);
+
+    // The data budget: its widget, its settings, the provider's figure.
+    await go("overview");
+    await rep("the data budget widget shows the period so far", await until(() => /of 250 GB/.test($("#budget-widget").textContent) && /Renews in \d+ days?/.test($("#budget-widget").textContent)), $("#budget-widget") && $("#budget-widget").textContent);
+    await rep("used today says what is left of the period", / left this period/.test($("#today-foot").textContent), $("#today-foot").textContent);
+    await go("settings/budget");
+    const allowance = $('[data-path="budget.allowance_gb"]');
+    await rep("the data budget settings are bound", allowance && allowance.value === "250" && $('[data-path="budget.reset_day"]').value === "1", allowance && allowance.value);
+    type(allowance, "300");
+    await rep("changing the allowance is a change to apply", await until(() => /1 change is/.test(barText())), barText());
+    await rep("this period is shown with Beacon's own count", /Beacon's own count/.test($("#budget-facts").textContent), $("#budget-facts").textContent);
+    $("#reading-remaining").value = "100";
+    $("#reading-total").value = "300";
+    $('[data-act="reading-use"]').click();
+    await rep("the provider's figure is used once given", await until(() => /Your provider/.test($("#budget-facts").textContent) && /of 300 GB/.test($("#budget-facts").textContent) && $('[data-act="reading-forget"]')), $("#budget-facts").textContent);
+    $('[data-act="reading-forget"]').click();
+    await rep("and can be forgotten", await until(() => /Beacon's own count/.test($("#budget-facts").textContent)), $("#budget-facts").textContent);
+    $('[data-act="discard"]').click();
+    await wait(300);
+
+    // Devices can be ordered by what they used.
+    await go("devices");
+    $$("#dev-sort .filter").find((f) => /This period/.test(f.textContent)).click();
+    await wait(300);
+    const sizes = $$("#dev-list .item .rate").map((r) => r.textContent);
+    const bytes = sizes.map((t) => parseFloat(t) * 1024 ** ["B", "KB", "MB", "GB"].indexOf(t.split(" ")[1]));
+    await rep("the device list orders by use this period, and says how much", sizes.length >= 9 && sizes.every((t) => /^[\d.]+ (B|KB|MB|GB)$/.test(t))
+      && bytes.every((b, i) => i === 0 || b <= bytes[i - 1]), sizes.join(", "));
+    await go("device/a8:23:fe:91:0c:5e");
+    await rep("a device's page shows this period, both ways", /^[\d.]+ (KB|MB|GB) down, [\d.]+ (B|KB|MB|GB) up$/.test($("#device-period-foot").textContent), $("#device-period-foot").textContent);
 
     // Go anywhere, and the dark theme.
     dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
@@ -517,6 +563,7 @@ def main():
         ("settings/wifi", (1360, 1300)),
         ("night-settings/dns", (1360, 1500)),
         ("settings/vpn", (1360, 1000)),
+        ("settings/budget", (1360, 1300)),
         ("settings/backup", (1360, 1000)),
     ]
     shots = [run(mode, size, args, report_port, args.out) for mode, size in plan if args.only in (None, mode)]
