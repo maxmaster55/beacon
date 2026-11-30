@@ -56,18 +56,19 @@ Night being the dark one; until you pick, the page follows your system's
 light or dark setting.
 
 - **Overview.** Whether the internet is up, how fast it is going, latency,
-  what was used today, who is using the most right now, and each connection
-  the router has.
-- **Devices.** Everything that has joined, by name, maker and kind. Per
-  device: block it, reserve its address, give it a bedtime, limit its
-  speed, wake it. A device you have not seen before raises an alert.
+  what was used today and how much of the data budget is left, who is using
+  the most right now, and each connection the router has.
+- **Devices.** Everything that has joined, by name, maker and kind, and what
+  each used today and this billing period. Per device: block it, reserve
+  its address, give it a bedtime, limit its speed, wake it. A device you
+  have not seen before raises an alert.
 - **Firewall.** Port forwards, your own rules between zones (home,
   internet, guest, VPN, the router), and the built-in rules in words.
 - **Settings.** Internet (automatic, fixed address or PPPoE; MTU, IPv6),
   the home network and the addresses it hands out, DNS with blocklists and
   local names, Wi-Fi with a guest network, WireGuard VPN with QR codes,
-  fair sharing (SQM), a dynamic name, static routes, diagnostics, alerts,
-  backup and earlier versions.
+  fair sharing (SQM), a data budget, a dynamic name, static routes,
+  diagnostics, alerts, backup and earlier versions.
 - **Go anywhere.** Ctrl+K (Cmd+K) jumps to any device, page or section.
 
 ## Changes cannot lock you out
@@ -83,13 +84,15 @@ version you can load again.
 | What | How |
 | --- | --- |
 | Ports, bridges, addresses, WireGuard | Units in `/run/systemd/network`, then `networkctl reload` |
-| Firewall, NAT, forwards, per-device rules | One nftables table, `inet beacon`, replaced as a whole |
+| Firewall, NAT, forwards, per-device rules | The nftables table `inet beacon`, replaced as a whole |
+| Counting each device's downloads | The nftables table `bridge beacon_meter`, replaced as a whole. It is loaded after `inet beacon`, on its own: if the kernel refuses it, only the count is missing |
+| The modem on the home subnet | The nftables table `bridge beacon`, in that mode only |
 | DHCP, DNS, blocking | A `dnsmasq` that `beacond` runs and restarts if it dies |
 | Wi-Fi | A `hostapd` that `beacond` runs |
 | PPPoE | A `pppd` that `beacond` runs |
 | Fair sharing | `tc` with CAKE on the internet port and the home bridge |
 
-Beacon only ever touches its own table and its own units, so other rules on
+Beacon only ever touches its own tables and its own units, so other rules on
 the machine (Docker's, for one) stay as they are. The units live in `/run`,
 which is cleared at boot: remove Beacon and restart, and the machine is as
 it was. `beacond` puts the kept settings back each time it starts, so run
@@ -99,6 +102,34 @@ On a machine with Docker, Docker sets the kernel's forwarding policy to
 drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
 passes; its own table still decides what is allowed. Ports that Docker
 publishes stay reachable from the internet, as on any Docker host.
+
+## Data budget
+
+If your provider allows so much data a month, switch on Settings, Data
+budget. Beacon counts the whole line in its own firewall rules (every
+device, the router itself, its containers and the VPN), keeps what was
+used each day, and warns when a share of the allowance is gone, when it
+is all gone, and when one day uses more than its share of what is left.
+Each device's use this period is on its page and in the device list.
+
+Beacon cannot count while it is not running, and the provider counts in
+its own way, so its figure is the one that matters. Enter what the
+provider's app or account page says under "What your provider says", and
+Beacon goes by that, plus what it counts from then on, until the period
+renews.
+
+A program can do the same: write the figure to `quota-reading.json` in
+Beacon's data folder (`/var/lib/beacon` as root). Beacon reads it within
+two seconds of it changing; one it cannot use says why in Activity. Write
+it to another name and rename it, so it is never read half written.
+
+```json
+{"remaining": 39996882944, "total": 150323855360, "renews_on": "2026-12-17", "taken_at": 1764540000}
+```
+
+`remaining` and `total` are bytes, `renews_on` is the day the allowance
+renews (or `""` when the provider does not say), and `taken_at` is when
+the provider gave the figure, in Unix seconds (`0` for now).
 
 `beacond --render DIR` writes the files your settings turn into without
 applying anything; add `--config FILE` to render a settings export.
@@ -152,6 +183,7 @@ To reset a password, stop the server, run
 ```sh
 cargo test
 python3 scripts/check-net-rules.py    # firewall and DNS, with real traffic in namespaces
+python3 scripts/check-shared-subnet.py   # the same for a modem on the home subnet
 python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser
 python3 scripts/check-net-web.py --only motion   # just how lists and widgets move

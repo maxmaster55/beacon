@@ -9,6 +9,9 @@ says what Beacon is; this says how to change it without breaking it.
 sh scripts/build-web.sh                           # frontend -> web/pkg (about a minute)
 cargo test                                        # unit tests, all crates
 cargo build -p beacond                            # the check scripts run target/debug/beacond
+python3 scripts/check-net-rules.py                # the rules, with real traffic in namespaces
+python3 scripts/check-shared-subnet.py            # the same, for a modem on the home subnet
+python3 scripts/check-net-server.py               # beacond over the socket, and after a restart
 python3 scripts/check-net-web.py --only motion    # list and widget motion, headless Firefox
 python3 scripts/check-net-web.py                  # every page: the tour, then screenshots
 sh scripts/deploy-web.sh                          # copy the page to the running router
