@@ -196,6 +196,43 @@ the provider gave the figure, in Unix seconds (`0` for now). A figure
 refused only because of the router's clock (taken in the future, or more
 than an hour ago) is tried again until the clock agrees.
 
+### Logging in to the provider
+
+For WE (Telecom Egypt), Beacon can read the figure itself: under "What
+your provider says", choose "My WE account", enter the landline number
+with its area code and the my.te.eg password, and apply. Beacon then logs
+in to the account the way the my.te.eg site does, adds up the line's
+current allowances (the main quota and any add-ons that have not ended
+or been used up), takes the main quota's end as the renewal date, and
+uses that figure as if you had entered it. The panel says when it last
+read one, or why the last try failed; "Fetch now" asks at once.
+
+- **What is stored.** The number and password are settings like the
+  PPPoE password: in Beacon's database, in settings exports and the
+  settings file, and shown to whoever is logged in to the page. Changes
+  name the password without showing it. The session WE hands out is
+  never stored.
+- **Who sees the number.** It goes to my.te.eg, and also to TE's captcha
+  service, `captcha.te.eg`, which the login asks for a token first.
+- **How often.** Two minutes after Beacon starts or the login is
+  changed, then every six hours. Never twice within 15 minutes, restarts
+  included, and "Fetch now" is refused within that time too.
+- **Captchas.** Logins close together make WE ask for an image captcha
+  (three or four within a few minutes did), which nobody is there to
+  solve. Beacon then waits the usual six hours, and twelve and then
+  twenty-four while it keeps failing. Every other failure waits the same
+  way. Activity says each new reason once, not every try.
+- **A wrong password** stops the logins until the number or password is
+  changed (or "Fetch now" is pressed), so the account is not locked.
+- **It can break.** The API is the site's own, unofficial and
+  undocumented, and WE can change it at any time. Beacon then says why
+  it could not read the figure, and the budget goes on with the last one
+  and its own count.
+
+The demo never contacts WE: it makes a figure up a moment after the
+login is set. Logging in needs the `hmac` crate (and `ureq`'s cookie
+support), for the request signatures and the session.
+
 ## Speed limits
 
 Each device can have a limit of its own, down and up, on its page; Fair
