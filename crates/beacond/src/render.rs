@@ -373,7 +373,10 @@ pub fn nftables(config: &Config) -> String {
 /// into a home bridge, which is everything it routes there. Frames bridged
 /// from one home device to another never pass it, and what the router
 /// itself sends (DNS, DHCP, this page) comes from a home address and is
-/// left out. Nothing here drops or changes a frame.
+/// left out. "From outside" means from an address outside the home and
+/// guest networks, so what VPN devices or the router's own containers send
+/// a device counts as its download too. Nothing here drops or changes a
+/// frame.
 pub fn meter(config: &Config) -> String {
     let mut homes = vec![lan_net(config).cidr()];
     if guest_on(config) {
@@ -1052,9 +1055,33 @@ mod tests {
         assert!(bridge.contains("ether type ip6 ip6 saddr != fe80::/10 jump from_outside"));
         assert!(bridge.contains("update @acct_down { ether daddr counter }"));
         assert_eq!(bridge.matches('{').count(), bridge.matches('}').count());
-        // Counting never decides anything.
-        for word in ["drop", "reject", "limit"] {
-            assert!(!bridge.contains(word), "{word}");
+        // Counting never decides anything: not the meter, and not the
+        // counting chains of the main table, in any mode.
+        let decides = |text: &str| {
+            [
+                "drop",
+                "reject",
+                "limit",
+                "accept\n",
+                "dnat",
+                "snat",
+                "masquerade",
+                "redirect",
+                " set ",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
+        };
+        assert!(!decides(&bridge));
+        let mut shared = router();
+        shared.wan.mode = WanMode::Shared;
+        for config in [router(), full(), shared] {
+            let text = nftables(&config);
+            for chain in ["line_in", "line_out", "account"] {
+                let start = text.find(&format!("chain {chain} {{")).unwrap();
+                let body = &text[start..start + text[start..].find("\t}").unwrap()];
+                assert!(!decides(body), "{chain}: {body}");
+            }
         }
 
         // Guests are devices too; without IPv6 there is nothing to count there.

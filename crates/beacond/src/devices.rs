@@ -256,9 +256,12 @@ impl Registry {
             }
             known.signal = host.signal;
             known.online = host.online;
+            // A direction that could not be read leaves its counter alone.
             let used = Used {
-                down: known.down_count.take(host.down_total),
-                up: known.up_count.take(host.up_total),
+                down: host
+                    .down_total
+                    .map_or(0, |total| known.down_count.take(total)),
+                up: host.up_total.map_or(0, |total| known.up_count.take(total)),
             };
             if dt > 0.0 {
                 known.down = used.down as f64 / dt;
@@ -344,7 +347,8 @@ mod tests {
             hostname: name.into(),
             online: true,
             medium: Medium::Wifi5,
-            down_total,
+            down_total: Some(down_total),
+            up_total: Some(0),
             ..Host::default()
         }
     }
@@ -404,6 +408,16 @@ mod tests {
         // The rules were reloaded and the counter began again.
         let update = registry.update(&[host(TV, "tv", 500)], 104, 2.0, true);
         assert_eq!(update.used[0].1.down, 500);
+        // A reading that failed is no reading: it must not make the next
+        // one look like the whole counter is new.
+        let failed = Host {
+            down_total: None,
+            ..host(TV, "tv", 0)
+        };
+        let update = registry.update(&[failed], 106, 2.0, true);
+        assert_eq!(update.used[0].1, Used::default());
+        let update = registry.update(&[host(TV, "tv", 900)], 108, 2.0, true);
+        assert_eq!(update.used[0].1.down, 400);
     }
 
     #[test]

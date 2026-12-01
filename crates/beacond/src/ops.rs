@@ -124,7 +124,9 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
             .map_err(|_| "The test was interrupted.".to_owned())?;
             sent.map(|()| notice("Test notification sent."))
         }
-        ClientMsg::SetReading { reading } => budget::set_reading(shared, reading).map(notice),
+        ClientMsg::SetReading { reading } => budget::set_reading(shared, reading)
+            .map(notice)
+            .map_err(|refusal| refusal.reason),
         ClientMsg::ClearReading => {
             budget::clear_reading(shared);
             Ok(notice("The data budget follows Beacon's own count again."))

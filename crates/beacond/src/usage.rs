@@ -1,12 +1,14 @@
 //! What the internet line and each device used, today and over the billing
-//! period, kept in the database so a restart loses at most a few seconds.
+//! period, kept in the database. Today's figures are written every half
+//! minute and when the day changes, so stopping `beacond` loses up to half
+//! a minute of counting.
 //!
 //! The kernel's counters start again whenever the rules are reloaded and
 //! when a device's entry expires after a day idle; [`Counter`] turns them
 //! into what was added. Traffic while `beacond` is not running is not
 //! counted by anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use beacon_proto::net::Used;
 use chrono::{Datelike, Days, NaiveDate};
@@ -55,8 +57,8 @@ pub struct Usage {
     today: HashMap<String, Used>,
     /// The period's days before today, from the database.
     earlier: HashMap<String, Used>,
-    /// Today has changed since it was last saved.
-    dirty: bool,
+    /// Who used something today since it was last saved.
+    changed: HashSet<String>,
 }
 
 impl Usage {
@@ -85,7 +87,7 @@ impl Usage {
     pub fn add(&mut self, mac: &str, used: Used) {
         if used != Used::default() {
             *self.today.entry(mac.to_owned()).or_default() += used;
-            self.dirty = true;
+            self.changed.insert(mac.to_owned());
         }
     }
 
@@ -94,15 +96,11 @@ impl Usage {
         self.add(LINE, used);
     }
 
-    /// Writes today's totals, if they changed.
+    /// Writes today's totals of those that changed.
     pub fn flush(&mut self, db: &Db) {
-        if !self.dirty {
-            return;
+        for who in self.changed.drain() {
+            db.save_usage(self.day, &who, self.today[&who]);
         }
-        for (who, used) in &self.today {
-            db.save_usage(self.day, who, *used);
-        }
-        self.dirty = false;
     }
 
     /// What a device used today, and in the period so far.
@@ -161,6 +159,7 @@ mod tests {
 
         // A restart: what was saved comes back, and today goes on from it.
         usage.flush(&db);
+
         let mut again = Usage::default();
         again.roll(&db, date(2026, 11, 30), date(2026, 11, 16));
         assert_eq!(again.of(TV), (used(50, 5), used(1_050, 105)));
@@ -177,5 +176,22 @@ mod tests {
         again.roll(&db, date(2027, 12, 25), date(2027, 12, 16));
         assert!(db.usage_between(0, 20261120).is_empty());
         assert_eq!(db.usage_between(20261120, 20261201)[TV], used(51, 6));
+    }
+
+    #[test]
+    fn only_what_changed_is_written_again() {
+        let db = Db::in_memory(MIGRATIONS);
+        let used = |down, up| Used { down, up };
+        let mut usage = Usage::default();
+        usage.roll(&db, date(2026, 11, 30), date(2026, 11, 1));
+        usage.add(TV, used(5, 5));
+        usage.add_line(used(9, 9));
+        usage.flush(&db);
+        // Someone else's row changes under it; only the TV is written next.
+        db.save_usage(20261130, LINE, used(1, 1));
+        usage.add(TV, used(1, 0));
+        usage.flush(&db);
+        let today = db.usage_between(20261130, 20261131);
+        assert_eq!((today[TV], today[LINE]), (used(6, 5), used(1, 1)));
     }
 }

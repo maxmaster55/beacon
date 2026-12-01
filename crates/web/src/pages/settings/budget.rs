@@ -1,7 +1,7 @@
 //! Data budget: the provider's allowance, how this period is going, and the
 //! provider's own figure when it differs from Beacon's count.
 
-use beacon_proto::net::{BudgetState, BudgetStatus, ClientMsg, Reading};
+use beacon_proto::net::{Budget as BudgetConfig, BudgetState, BudgetStatus, ClientMsg, Reading};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -121,9 +121,13 @@ fn Provider() -> impl IntoView {
     let total = NodeRef::<html::Input>::new();
     let renews = NodeRef::<html::Input>::new();
     let use_figure = move |_| {
-        let gb = |input| read(input).replace(',', ".").parse::<f64>().ok().filter(|gb| *gb >= 0.0);
+        let most = f64::from(BudgetConfig::MAX_GB);
+        let gb = |input| {
+            let gb = read(input).replace(',', ".").parse::<f64>().ok()?;
+            (0.0..=most).contains(&gb).then_some(gb)
+        };
         let (Some(left), Some(all)) = (gb(remaining), gb(total)) else {
-            store.say("Enter what is left and the allowance in GB.");
+            store.say("Enter what is left and the allowance in GB, up to 100,000.");
             return;
         };
         let bytes = |gb: f64| (gb * fmt::GB) as u64;

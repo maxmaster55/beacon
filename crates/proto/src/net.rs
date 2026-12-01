@@ -403,6 +403,11 @@ pub struct Budget {
     pub pace: bool,
 }
 
+impl Budget {
+    /// The largest allowance Beacon takes, in GB, from the settings or the provider.
+    pub const MAX_GB: u32 = 100_000;
+}
+
 impl Default for Budget {
     fn default() -> Budget {
         Budget {
@@ -682,6 +687,9 @@ pub struct BudgetStatus {
     /// Bytes used today, and what today may use to make the rest last.
     pub today_used: u64,
     pub today_share: u64,
+    /// Today has used its share, the warning about a heavy day is on, and
+    /// the allowance is not used up. It holds until midnight.
+    pub heavy_day: bool,
     pub state: BudgetState,
     /// The provider's own figure, while it is the one in use.
     pub reading: Option<Reading>,

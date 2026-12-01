@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use beacon_proto::net::{Band, Config, DeviceRule, Proto, WanMode, Zone};
+use beacon_proto::net::{Band, Budget, Config, DeviceRule, Proto, WanMode, Zone};
 
 /// An IPv4 network: address and prefix length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -543,7 +543,7 @@ pub fn check(mut config: Config) -> Result<Config, String> {
         }
     }
     let budget = &config.budget;
-    if budget.enabled && !(1..=100_000).contains(&budget.allowance_gb) {
+    if budget.enabled && !(1..=Budget::MAX_GB).contains(&budget.allowance_gb) {
         return Err("Data budget: enter the allowance in GB, from 1 to 100,000.".into());
     }
     if !(1..=31).contains(&budget.reset_day) {

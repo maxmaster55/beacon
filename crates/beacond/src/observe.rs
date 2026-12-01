@@ -17,9 +17,11 @@ pub struct Host {
     pub medium: Medium,
     pub signal: Option<i32>,
     pub online: bool,
-    /// Bytes from and to the internet since its counter began.
-    pub down_total: u64,
-    pub up_total: u64,
+    /// Bytes from and to the internet since its counter began. `None` when
+    /// that count could not be read this time, which is not the same as 0:
+    /// a 0 would make the next reading look like all new.
+    pub down_total: Option<u64>,
+    pub up_total: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -146,19 +148,19 @@ pub fn parse_stations(text: &str) -> Vec<(String, Option<i32>)> {
 }
 
 /// `nft -j list set`: bytes counted per element, here a hardware address.
-pub fn parse_acct(json: &str) -> HashMap<String, u64> {
+/// `None` unless the output holds the set.
+pub fn parse_acct(json: &str) -> Option<HashMap<String, u64>> {
+    let root = serde_json::from_str::<Value>(json).ok()?;
+    let items = root["nftables"].as_array()?;
+    let set = items.iter().find(|item| item["set"].is_object())?;
     let mut totals = HashMap::new();
-    let Ok(root) = serde_json::from_str::<Value>(json) else {
-        return totals;
-    };
-    let sets = root["nftables"].as_array().into_iter().flatten();
-    for elem in sets.flat_map(|item| item["set"]["elem"].as_array().into_iter().flatten()) {
+    for elem in set["set"]["elem"].as_array().into_iter().flatten() {
         let elem = &elem["elem"];
         if let (Some(ip), Some(bytes)) = (elem["val"].as_str(), elem["counter"]["bytes"].as_u64()) {
             totals.insert(ip.to_owned(), bytes);
         }
     }
-    totals
+    Some(totals)
 }
 
 /// `nft -j list counters table ...`: packets and bytes, by counter name.
@@ -303,8 +305,13 @@ mod tests {
         let json = r#"{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}, {"set": {"family": "bridge", "name": "acct_down", "table": "beacon_meter", "type": "ether_addr", "handle": 3, "size": 4096, "flags": ["timeout", "dynamic"], "timeout": 86400, "elem": [{"elem": {"val": "02:00:00:00:00:10", "expires": 86399, "counter": {"packets": 891, "bytes": 1807444}}}]}}]}"#;
         assert_eq!(
             parse_acct(json),
-            HashMap::from([("02:00:00:00:00:10".to_owned(), 1807444)])
+            Some(HashMap::from([("02:00:00:00:00:10".to_owned(), 1807444)]))
         );
+        // An empty set is a reading of nothing; no set is no reading.
+        let empty = r#"{"nftables": [{"metainfo": {}}, {"set": {"family": "inet", "name": "acct_up", "table": "beacon"}}]}"#;
+        assert_eq!(parse_acct(empty), Some(HashMap::new()));
+        assert_eq!(parse_acct(r#"{"nftables": [{"metainfo": {}}]}"#), None);
+        assert_eq!(parse_acct("not json"), None);
         let json = r#"{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}, {"counter": {"family": "inet", "name": "wan_dropped", "table": "beacon", "handle": 2, "packets": 0, "bytes": 0}}, {"counter": {"family": "inet", "name": "line_down", "table": "beacon", "handle": 3, "packets": 897, "bytes": 1807856}}, {"counter": {"family": "inet", "name": "line_up", "table": "beacon", "handle": 4, "packets": 2, "bytes": 168}}]}"#;
         let counters = parse_counters(json);
         assert_eq!(counters.len(), 3);

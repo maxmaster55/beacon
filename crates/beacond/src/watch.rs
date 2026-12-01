@@ -193,10 +193,7 @@ pub fn evaluate(
         }
         // Today's share stays the same all day, so this comes at most once
         // a day and goes at midnight.
-        if config.budget.pace
-            && budget.state != BudgetState::Spent
-            && budget.today_used >= budget.today_share
-        {
+        if budget.heavy_day {
             add(
                 "budget:pace".into(),
                 Level::Warn,
@@ -261,6 +258,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     // Where the line's totals last came from; a change of source is a new start.
     let mut line_counted = None;
     let mut dropped = Daily::default();
+    let mut reading_file = budget::ReadingFile::default();
     let mut day = 0;
     let mut tick: u64 = 0;
     let mut last = Instant::now();
@@ -282,7 +280,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         roles(&mut seen.links, &config);
 
         // The data budget's period, after any figure the provider left.
-        budget::poll_file(&shared);
+        reading_file.poll(&shared);
         let date = local.date_naive();
         let (period, held) = budget::current(&shared, &config.budget, date);
         if line_counted != Some(seen.line_counted) {
@@ -303,9 +301,13 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             SETTLE_SECS
         };
         let settling = now.saturating_sub(born) < settle;
-        let (devices, update, (line_today, line_period)) = {
-            let mut registry = shared.registry.lock().unwrap();
-            let update = registry.update(&seen.hosts, now, dt, settling);
+        let update = shared
+            .registry
+            .lock()
+            .unwrap()
+            .update(&seen.hosts, now, dt, settling);
+        // The database is written with only `usage` held.
+        let (line_today, line_period) = {
             let mut usage = shared.usage.lock().unwrap();
             if usage.stale(date, period.start) {
                 usage.roll(&shared.db, date, period.start);
@@ -317,7 +319,12 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             if tick % FLUSH_EVERY == 0 {
                 usage.flush(&shared.db);
             }
-            (registry.list(|mac| usage.of(mac)), update, usage.line())
+            usage.line()
+        };
+        let devices = {
+            let registry = shared.registry.lock().unwrap();
+            let usage = shared.usage.lock().unwrap();
+            registry.list(|mac| usage.of(mac))
         };
         for stored in &update.save {
             shared.db.save_device(stored);
@@ -791,6 +798,7 @@ mod tests {
             used: 85 * gb,
             today_used: 3 * gb,
             today_share: 2 * gb,
+            heavy_day: true,
             state: BudgetState::Warn,
             ..BudgetStatus::default()
         });
@@ -805,14 +813,13 @@ mod tests {
         assert!(found[0]
             .text
             .contains("85% of the data budget is used: 85.0 GB of 100.0 GB"));
-        // Without the pace warning, only the share used is said.
-        config.budget.pace = false;
+        // Without a heavy day, only the share used is said.
+        snapshot.budget.as_mut().unwrap().heavy_day = false;
         assert_eq!(
             keys(&snapshot, &config, true),
             [("budget".to_owned(), Level::Warn)]
         );
-        // Spent is critical, and a day's share means nothing any more.
-        config.budget.pace = true;
+        // Spent is critical.
         let status = snapshot.budget.as_mut().unwrap();
         status.used = 100 * gb;
         status.state = BudgetState::Spent;

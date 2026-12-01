@@ -341,21 +341,16 @@ impl Real {
             Band::G2 => Medium::Wifi2,
             Band::G5 => Medium::Wifi5,
         };
-        let (mut down, mut up) = (HashMap::new(), HashMap::new());
+        // Each direction is `None` when it could not be read.
+        let (mut down, mut up) = (None, None);
         if self.root {
-            if let Ok(json) = output(
-                "nft",
-                &["-j", "list", "set", "bridge", METER_TABLE, "acct_down"],
-            )
-            .await
-            {
-                down = observe::parse_acct(&json);
-                seen.metered = true;
-            }
-            if let Ok(json) = output("nft", &["-j", "list", "set", "inet", TABLE, "acct_up"]).await
-            {
-                up = observe::parse_acct(&json);
-            }
+            let set = |family, table, name| async move {
+                let json = output("nft", &["-j", "list", "set", family, table, name]).await;
+                json.ok().and_then(|json| observe::parse_acct(&json))
+            };
+            down = set("bridge", METER_TABLE, "acct_down").await;
+            up = set("inet", TABLE, "acct_up").await;
+            seen.metered = down.is_some();
             if config.vpn.enabled {
                 if let Ok(text) = output("wg", &["show", VPN_IFACE, "dump"]).await {
                     seen.peers = observe::parse_wg(&text);
@@ -371,6 +366,10 @@ impl Real {
         // they are (e.g. a raw `eno1` with no bridge yet).
         let on_home = |dev: &str| {
             dev == LAN_BRIDGE || dev == GUEST_BRIDGE || config.lan.ifaces.iter().any(|i| i == dev)
+        };
+        // A device the set does not list has counted nothing yet.
+        let total = |set: &Option<HashMap<String, u64>>, mac: &str| {
+            set.as_ref().map(|set| set.get(mac).copied().unwrap_or(0))
         };
         for n in observe::parse_neigh(&neighbours) {
             if !on_home(&n.dev) {
@@ -400,8 +399,8 @@ impl Real {
             hosts.insert(
                 n.mac.clone(),
                 Host {
-                    down_total: down.get(&n.mac).copied().unwrap_or(0),
-                    up_total: up.get(&n.mac).copied().unwrap_or(0),
+                    down_total: total(&down, &n.mac),
+                    up_total: total(&up, &n.mac),
                     medium,
                     signal: station.copied().flatten(),
                     online: n.present,
@@ -532,7 +531,12 @@ impl Real {
         };
         match loaded {
             Ok(_) => log.push(format!("nft -f {}", meter.display())),
-            Err(message) => beacon_kit::log!("the download meter was not loaded: {message}"),
+            Err(message) => {
+                beacon_kit::log!("the download meter was not loaded: {message}");
+                // The meter of the earlier settings would go on counting by
+                // their home networks. Without it, the count says it is missing.
+                let _ = output("nft", &["delete", "table", "bridge", METER_TABLE]).await;
+            }
         }
         if config.wan.mode == beacon_proto::net::WanMode::Shared {
             // `table bridge` / `meta ibrname` can autoload `br_netfilter`; disable

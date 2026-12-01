@@ -2,10 +2,12 @@
 //! is used, and the provider's own figure when someone gives it.
 //!
 //! Beacon's count is the whole line, from its own counters. The provider
-//! counts differently (and counts while Beacon is not running), so its
-//! figure, when given, is taken as the truth: the difference to Beacon's
-//! count at that moment is kept, and added from then on until the period
-//! ends.
+//! counts differently, and also while Beacon is not running, so its figure,
+//! when given, is taken as the truth. Beacon keeps the difference between
+//! that figure and its own count for the period at the moment the figure
+//! arrives, and adds it to its count until the period ends. Use between
+//! when the provider took the figure and when it arrived is not in that
+//! difference, which is why a figure more than an hour old is refused.
 
 use beacon_proto::net::{Budget, BudgetState, BudgetStatus, Reading};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
@@ -26,6 +28,8 @@ const FILE_SEEN_KEY: &str = "quota_file_seen";
 pub const READING_FILE: &str = "quota-reading.json";
 /// How far ahead of the router's clock a figure may say it was taken.
 const CLOCK_SLACK_SECS: u64 = 60;
+/// How old a figure may be: use since it was taken is not in it.
+const MAX_AGE_SECS: u64 = 3_600;
 
 /// A billing period: from `start` up to, not including, `end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,31 @@ pub struct Held {
     /// What to add to Beacon's count for the period to get the provider's.
     /// Negative when Beacon had counted more.
     pub adjust: i64,
+}
+
+/// Why a figure was not used.
+#[derive(Debug, PartialEq)]
+pub struct Refusal {
+    pub reason: String,
+    /// The reason depends on the router's clock, which may be put right
+    /// later, so the same figure is worth trying again.
+    pub clock: bool,
+}
+
+impl Refusal {
+    fn bad(reason: &str) -> Refusal {
+        Refusal {
+            reason: reason.to_owned(),
+            clock: false,
+        }
+    }
+
+    fn clock(reason: &str) -> Refusal {
+        Refusal {
+            reason: reason.to_owned(),
+            clock: true,
+        }
+    }
 }
 
 /// The date in this month that falls on `day`, or the month's last day.
@@ -105,32 +134,46 @@ fn check(
     now: u64,
     today: NaiveDate,
     reset_day: u8,
-) -> Result<(Reading, Option<NaiveDate>), String> {
+) -> Result<(Reading, Option<NaiveDate>), Refusal> {
     if reading.total == 0 {
-        return Err("The allowance must be more than nothing.".into());
+        return Err(Refusal::bad("The allowance must be more than nothing."));
+    }
+    if reading.total > u64::from(Budget::MAX_GB) * GB {
+        return Err(Refusal::bad(
+            "An allowance above 100,000 GB is not a limit.",
+        ));
     }
     if reading.remaining > reading.total {
-        return Err("What is left cannot be more than the allowance.".into());
+        return Err(Refusal::bad(
+            "What is left cannot be more than the allowance.",
+        ));
     }
     if reading.taken_at == 0 {
         reading.taken_at = now;
     }
     if reading.taken_at > now + CLOCK_SLACK_SECS {
-        return Err(
-            "That figure says it was taken in the future. Check the router's clock.".into(),
-        );
+        return Err(Refusal::clock(
+            "That figure says it was taken in the future. Check the router's clock.",
+        ));
+    }
+    if reading.taken_at + MAX_AGE_SECS < now {
+        return Err(Refusal::clock(
+            "That figure is more than an hour old, and what was used since is not in it. Enter a fresh one.",
+        ));
     }
     reading.renews_on = reading.renews_on.trim().to_owned();
     if reading.renews_on.is_empty() {
         return Ok((reading, None));
     }
-    let renews =
-        parse_day(&reading.renews_on).ok_or("The renewal date must be a date like 2026-12-17.")?;
+    let renews = parse_day(&reading.renews_on)
+        .ok_or_else(|| Refusal::bad("The renewal date must be a date like 2026-12-17."))?;
     if renews <= today {
-        return Err("That renewal date has passed.".into());
+        return Err(Refusal::clock("That renewal date has passed."));
     }
     if period(reset_day, Some(renews), today).start > today {
-        return Err("That renewal date is more than a month away.".into());
+        return Err(Refusal::clock(
+            "That renewal date is more than a month away.",
+        ));
     }
     Ok((reading, Some(renews)))
 }
@@ -149,20 +192,26 @@ pub fn status(
         return None;
     }
     let (allowance, used) = match held {
-        Some(held) => (
-            held.reading.total,
-            u64::try_from(counted as i64 + held.adjust).unwrap_or(0),
-        ),
+        // Wide enough that no stored figure can overflow, then back in range.
+        Some(held) => {
+            let used = i128::from(counted) + i128::from(held.adjust);
+            (
+                held.reading.total,
+                used.clamp(0, i128::from(u64::MAX)) as u64,
+            )
+        }
         None => (u64::from(budget.allowance_gb) * GB, counted),
     };
     // Today and every day until the renewal share what was left this morning.
     let days_left = (period.end - today).num_days().max(1) as u64;
-    let today_share = (allowance.saturating_sub(used) + today_used) / days_left;
-    let state = if used >= allowance {
+    let today_share = allowance.saturating_sub(used).saturating_add(today_used) / days_left;
+    let spent = used >= allowance;
+    let heavy_day = budget.pace && !spent && today_used >= today_share;
+    let state = if spent {
         BudgetState::Spent
     } else if u128::from(used) * 100 >= u128::from(allowance) * u128::from(budget.warn_percent) {
         BudgetState::Warn
-    } else if budget.pace && today_used >= today_share {
+    } else if heavy_day {
         BudgetState::Pace
     } else {
         BudgetState::Fine
@@ -174,6 +223,7 @@ pub fn status(
         renews: midnight(period.end),
         today_used,
         today_share,
+        heavy_day,
         state,
         reading: held.map(|held| held.reading.clone()),
     })
@@ -196,46 +246,49 @@ pub fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / GB as f64)
 }
 
-/// The provider's figure from the last run, if one was in use.
+/// The provider's figure from the last run, if one was given.
 pub fn load(db: &crate::db::Db) -> Option<Held> {
     db.get(HELD_KEY)
         .and_then(|json| serde_json::from_str(&json).ok())
 }
 
-fn keep(shared: &Shared, held: Option<Held>) {
+/// Stores the figure, or forgets it. Called with `shared.reading` held, so
+/// that nothing changes it in between.
+fn keep(shared: &Shared, slot: &mut Option<Held>, held: Option<Held>) {
     let json = held
         .as_ref()
         .map(|held| serde_json::to_string(held).expect("readings serialise"))
         .unwrap_or_default();
     shared.db.set(HELD_KEY, &json);
-    *shared.reading.lock().unwrap() = held;
+    *slot = held;
 }
 
-/// The period today is in, and whether `held` still belongs to it: a figure
-/// is for one period, and lapses when that ends or the renewal day moves.
+/// The period today is in, and whether `held` is in force in it. A figure
+/// is for one period: it is in force only while today's period starts on
+/// the day the figure's did, so it stops counting once that period ends or
+/// the renewal day is moved.
 fn period_with(reset_day: u8, held: Option<&Held>, today: NaiveDate) -> (Period, bool) {
     let renews = held.and_then(|held| parse_day(&held.reading.renews_on));
     let now = period(reset_day, renews, today);
     match held {
         Some(held) if held.start != day_key(now.start) => (period(reset_day, None, today), false),
-        _ => (now, true),
+        Some(_) => (now, true),
+        None => (now, false),
     }
 }
 
-/// The period today is in and the provider's figure for it, if one is
-/// held. A figure that has lapsed is let go.
+/// The period today is in and the provider's figure for it, if one is in
+/// force. A figure out of force is kept, not dropped: a clock that is wrong
+/// for a while (before it is set at boot, say) must not lose it. The next
+/// figure, or Forget it, replaces it.
 pub fn current(shared: &Shared, budget: &Budget, today: NaiveDate) -> (Period, Option<Held>) {
-    let held = shared.reading.lock().unwrap().clone();
-    let (period, still) = period_with(budget.reset_day, held.as_ref(), today);
-    if !still {
-        keep(shared, None);
-        return (period, None);
-    }
-    (period, held)
+    let held = shared.reading.lock().unwrap();
+    let (period, in_force) = period_with(budget.reset_day, held.as_ref(), today);
+    (period, held.clone().filter(|_| in_force))
 }
 
 /// Uses the provider's figure from now on. Says what was done, or why not.
-pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, String> {
+pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal> {
     let budget = shared.stage.lock().unwrap().applied.budget.clone();
     let today = Local::now().date_naive();
     let (reading, renews) = check(reading, beacon_kit::now(), today, budget.reset_day)?;
@@ -253,14 +306,15 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, String> 
         gb(reading.remaining),
         gb(reading.total)
     );
-    keep(
-        shared,
-        Some(Held {
-            reading,
-            start: day_key(period.start),
-            adjust: used as i64 - counted as i64,
-        }),
-    );
+    // `used` is at most 100,000 GB and the count is clamped, so this
+    // cannot overflow.
+    let adjust = used as i64 - counted.min(i64::MAX as u64) as i64;
+    let held = Held {
+        reading,
+        start: day_key(period.start),
+        adjust,
+    };
+    keep(shared, &mut shared.reading.lock().unwrap(), Some(held));
     shared.emit(text.clone());
     if let Some(renews) = renews {
         if renewal_in(renews.year(), renews.month(), budget.reset_day) != renews {
@@ -276,30 +330,62 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, String> 
 
 /// Goes back to Beacon's own count.
 pub fn clear_reading(shared: &Shared) {
-    keep(shared, None);
+    keep(shared, &mut shared.reading.lock().unwrap(), None);
 }
 
-/// Takes the reading file when it has changed since it was last taken.
-/// A file that cannot be used says why, once, in Activity.
-pub fn poll_file(shared: &Shared) {
-    let path = shared.run.with_file_name(READING_FILE);
-    let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
-        return;
-    };
-    let stamp = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos())
-        .to_string();
-    if shared.db.get(FILE_SEEN_KEY).as_deref() == Some(stamp.as_str()) {
-        return;
-    }
-    shared.db.set(FILE_SEEN_KEY, &stamp);
-    let taken = std::fs::read_to_string(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|json| serde_json::from_str::<Reading>(&json).map_err(|e| e.to_string()))
-        .and_then(|reading| set_reading(shared, reading));
-    if let Err(reason) = taken {
-        shared.emit(format!("{} was not used. {reason}", path.display()));
+/// Watches the reading file, for the observe loop.
+#[derive(Default)]
+pub struct ReadingFile {
+    /// The file that was last said to be unusable for a reason of the
+    /// clock's: it is tried again each time, but said only once.
+    reported: Option<String>,
+}
+
+impl ReadingFile {
+    /// Takes the file when it has changed since it was last taken. One that
+    /// cannot be used says why, once, in Activity. One refused because of
+    /// the clock is tried again until the clock agrees.
+    pub fn poll(&mut self, shared: &Shared) {
+        let path = shared.run.with_file_name(READING_FILE);
+        let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
+            return;
+        };
+        let stamp = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos())
+            .to_string();
+        if shared.db.get(FILE_SEEN_KEY).as_deref() == Some(stamp.as_str()) {
+            return;
+        }
+        let taken = std::fs::read_to_string(&path)
+            .map_err(|e| Refusal::bad(&e.to_string()))
+            .and_then(|json| {
+                serde_json::from_str::<Reading>(&json).map_err(|e| Refusal::bad(&e.to_string()))
+            })
+            .and_then(|reading| set_reading(shared, reading));
+        match taken {
+            Err(refusal) if refusal.clock => {
+                if self.reported.as_deref() != Some(stamp.as_str()) {
+                    shared.emit(format!(
+                        "{} was not used yet. {}",
+                        path.display(),
+                        refusal.reason
+                    ));
+                    self.reported = Some(stamp);
+                }
+            }
+            Err(refusal) => {
+                shared.db.set(FILE_SEEN_KEY, &stamp);
+                shared.emit(format!(
+                    "{} was not used. {}",
+                    path.display(),
+                    refusal.reason
+                ));
+            }
+            Ok(_) => {
+                shared.db.set(FILE_SEEN_KEY, &stamp);
+            }
+        }
     }
 }
 
@@ -407,7 +493,11 @@ mod tests {
         assert!(period_with(1, Some(&undated), date(2026, 11, 30)).1);
         assert!(!period_with(1, Some(&undated), date(2026, 12, 1)).1);
         assert!(!period_with(17, Some(&undated), date(2026, 11, 30)).1);
-        assert!(period_with(17, None, date(2026, 11, 30)).1);
+        assert!(!period_with(17, None, date(2026, 11, 30)).1);
+        // A clock that wanders out of the period and back finds it again:
+        // being out of force does not drop it.
+        assert!(!period_with(1, Some(&dated), date(2027, 3, 1)).1);
+        assert!(period_with(1, Some(&dated), date(2026, 12, 2)).1);
     }
 
     #[test]
@@ -430,18 +520,27 @@ mod tests {
             check(reading(1, 2, "", now), now, today, 1).unwrap().1,
             None
         );
-        for (bad, why) in [
-            (reading(1, 0, "", now), "more than nothing"),
-            (reading(3, 2, "", now), "cannot be more"),
-            (reading(1, 2, "", now + 3_600), "future"),
-            (reading(1, 2, "17 December", now), "a date like"),
-            (reading(1, 2, "2026-11-30", now), "has passed"),
-            (reading(1, 2, "2027-01-17", now), "more than a month"),
+        let max = u64::from(Budget::MAX_GB) * GB;
+        assert!(check(reading(0, max, "", now), now, today, 1).is_ok());
+        assert!(check(reading(1, 2, "", now - 3_000), now, today, 1).is_ok());
+        for (bad, why, clock) in [
+            (reading(1, 0, "", now), "more than nothing", false),
+            (reading(0, max + 1, "", now), "not a limit", false),
+            (reading(0, 1 << 63, "", now), "not a limit", false),
+            (reading(3, 2, "", now), "cannot be more", false),
+            (reading(1, 2, "17 December", now), "a date like", false),
+            (reading(1, 2, "", now + 3_600), "future", true),
+            (
+                reading(1, 2, "", now - 3_700),
+                "more than an hour old",
+                true,
+            ),
+            (reading(1, 2, "2026-11-30", now), "has passed", true),
+            (reading(1, 2, "2027-01-17", now), "more than a month", true),
         ] {
-            assert!(
-                check(bad, now, today, 1).unwrap_err().contains(why),
-                "{why}"
-            );
+            let refusal = check(bad, now, today, 1).unwrap_err();
+            assert!(refusal.reason.contains(why), "{why}");
+            assert_eq!(refusal.clock, clock, "{why}");
         }
     }
 
@@ -466,6 +565,11 @@ mod tests {
         assert_eq!(fine.state, BudgetState::Fine);
         assert_eq!(at(&budget, 46, 6).today_share, 6 * GB);
         assert_eq!(at(&budget, 46, 6).state, BudgetState::Pace);
+        assert!(at(&budget, 46, 6).heavy_day && !at(&budget, 46, 5).heavy_day);
+        // A heavy day is still one when the warning share is passed too...
+        assert!(at(&budget, 85, 6).heavy_day);
+        // ...but not once all is used.
+        assert!(!at(&budget, 100, 6).heavy_day);
         assert_eq!(at(&budget, 80, 1).state, BudgetState::Warn);
         assert_eq!(at(&budget, 100, 1).state, BudgetState::Spent);
         budget.pace = false;
@@ -512,5 +616,24 @@ mod tests {
                 .used,
             0
         );
+        // Figures stored before there was a ceiling cannot overflow anything.
+        let huge = Held {
+            reading: Reading {
+                remaining: 0,
+                total: u64::MAX,
+                ..held.reading.clone()
+            },
+            adjust: i64::MAX,
+            ..held
+        };
+        let status = super::status(&budget, span, Some(&huge), u64::MAX, u64::MAX, today).unwrap();
+        assert_eq!((status.used, status.state), (u64::MAX, BudgetState::Spent));
+        let huge = Held {
+            adjust: i64::MIN,
+            ..huge
+        };
+        let status = super::status(&budget, span, Some(&huge), 0, u64::MAX, today).unwrap();
+        assert_eq!(status.used, 0);
+        assert_eq!(status.today_share, u64::MAX / 10);
     }
 }

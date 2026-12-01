@@ -71,6 +71,8 @@ fn sim(
                 Medium::Wifi2 => Some(-67),
                 _ => None,
             },
+            down_total: Some(0),
+            up_total: Some(0),
             ..Host::default()
         },
         rate: mbit * 125_000.0,
@@ -220,8 +222,8 @@ impl Demo {
                     rate = rate.min(limit as f64 * 125_000.0);
                 }
                 let down = (rate * STEP_SECS) as u64;
-                sim.host.down_total += down;
-                sim.host.up_total += down / 8;
+                sim.host.down_total = sim.host.down_total.map(|total| total + down);
+                sim.host.up_total = sim.host.up_total.map(|total| total + down / 8);
                 rx += down;
                 tx += down / 8;
             }
@@ -454,7 +456,14 @@ mod tests {
         let demo = Demo::new();
         let mut config = sample_config();
         let tv = "a8:23:fe:91:0c:5e";
-        let total = |seen: &Observed| seen.hosts.iter().find(|h| h.mac == tv).unwrap().down_total;
+        let total = |seen: &Observed| {
+            seen.hosts
+                .iter()
+                .find(|h| h.mac == tv)
+                .unwrap()
+                .down_total
+                .unwrap()
+        };
         let first = total(&demo.observe(&config));
         let second = total(&demo.observe(&config));
         assert!(second > first);
