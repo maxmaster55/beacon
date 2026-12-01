@@ -12,6 +12,9 @@ use a program that is not on PATH.
 """
 import json, os, shutil, socket, struct, subprocess, sys, tempfile, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import checklib  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
 BEACOND = os.path.join(TARGET, "debug", "beacond")
@@ -19,6 +22,7 @@ NFT = os.environ.get("NFT") or shutil.which("nft")
 DNSMASQ = os.environ.get("DNSMASQ") or shutil.which("dnsmasq")
 
 CAMERA_MAC = "02:00:00:00:00:80"
+PC_MAC = "02:00:00:00:00:10"
 KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 SETTINGS = {
@@ -38,7 +42,7 @@ SETTINGS = {
              "guest": {"enabled": True, "password": "guests only"}},
     "devices": [
         {"mac": CAMERA_MAC, "blocked": True, "bed_from": "23:00", "bed_to": "07:00"},
-        {"mac": "02:00:00:00:00:10", "fixed_ip": "192.168.1.10", "limit_mbit": 50,
+        {"mac": PC_MAC, "fixed_ip": "192.168.1.10", "limit_mbit": 50,
          "bed_from": "23:00", "bed_to": "07:00"},
     ],
 }
@@ -143,7 +147,7 @@ def main():
     sh("ip", "addr", "add", "192.168.9.1/24", "dev", "br-guest")
     sh("ip", "link", "add", "wg0", "type", "dummy")
     sh("ip", "addr", "add", "10.8.0.1/24", "dev", "wg0")
-    for name, ns, ip, mac in [("p", pc, "192.168.1.10", "02:00:00:00:00:10"), ("c", camera, "192.168.1.80", CAMERA_MAC)]:
+    for name, ns, ip, mac in [("p", pc, "192.168.1.10", PC_MAC), ("c", camera, "192.168.1.80", CAMERA_MAC)]:
         sh("ip", "link", "add", f"{name}0", "type", "veth", "peer", "name", f"{name}1")
         sh("ip", "link", "set", f"{name}1", "netns", ns.pid)
         sh("ip", "link", "set", f"{name}0", "master", "br-lan", "up")
@@ -193,24 +197,41 @@ def main():
 
     # Bedtime: the set Beacon fills by the clock.
     asleep = os.path.join(work, "asleep.nft")
-    open(asleep, "w").write("flush set inet beacon asleep\nadd element inet beacon asleep { 02:00:00:00:00:10 }\n")
+    open(asleep, "w").write(f"flush set inet beacon asleep\nadd element inet beacon asleep {{ {PC_MAC} }}\n")
     sh(NFT, "-f", asleep)
     check("a device in its bedtime is cut off", connect(pc, "203.0.113.1", 9000) is None)
     open(asleep, "w").write("flush set inet beacon asleep\n")
     sh(NFT, "-f", asleep)
     check("and is back when it ends", connect(pc, "203.0.113.1", 9000) == "203.0.113.7")
 
-    # The counters Beacon reads, parsed the way beacond parses them.
-    def elements(name):
-        root = json.loads(sh(NFT, "-j", "list", "set", "inet", "beacon", name).stdout)
-        return {e["elem"]["val"]: e["elem"]["counter"]["bytes"]
-                for item in root["nftables"] for e in item.get("set", {}).get("elem", [])}
-    down, up = elements("acct_down"), elements("acct_up")
-    check("downloads are counted per device", down.get("192.168.1.10", 0) > 0, str(down))
-    check("uploads are counted per device", up.get("192.168.1.10", 0) > 0, str(up))
-    root = json.loads(sh(NFT, "-j", "list", "counter", "inet", "beacon", "wan_dropped").stdout)
-    dropped = next(item["counter"]["packets"] for item in root["nftables"] if "counter" in item)
-    check("what the firewall drops is counted", dropped > 0, str(dropped))
+    # The counters Beacon reads, parsed the way beacond parses them. Uploads
+    # are counted in the main table; downloads in a bridge table of their own,
+    # which only sees what the router itself sends into the home network.
+    meter = os.path.join(out, "meter.nft")
+    done = sh(NFT, "-f", meter, check_=False)
+    check("the per-device download meter loads, twice",
+          done.returncode == 0 and sh(NFT, "-f", meter, check_=False).returncode == 0, done.stderr.strip()[:300])
+
+    def downloads():
+        return checklib.downloads(NFT).get(PC_MAC, 0)
+
+    connect(pc, "203.0.113.1", 9000)
+    down, up = downloads(), checklib.uploads(NFT).get(PC_MAC, 0)
+    check("downloads are counted per device, by hardware address", down > 0, str(down))
+    check("uploads are counted per device, by hardware address", up > 0, str(up))
+    router = subprocess.Popen([sys.executable, "-c", SERVER, "8788"], stdout=subprocess.PIPE, text=True)
+    router.stdout.readline()
+    connect(camera, "192.168.1.10", 9000)
+    connect(pc, "192.168.1.1", 8788)
+    router.kill()
+    check("traffic inside the home network and with the router is not counted", downloads() == down,
+          f"{down} -> {downloads()}")
+    connect(provider, "203.0.113.7", 8096)
+    check("a connection from the internet to a forwarded port is the device's download", downloads() > down)
+    line = checklib.counters(NFT)
+    check("the whole line is counted both ways",
+          line["line_down"]["bytes"] > 0 and line["line_up"]["bytes"] > 0, str(line))
+    check("what the firewall drops is counted", line["wan_dropped"]["packets"] > 0, str(line))
 
     # Docker's forwarding policy.
     sh(NFT, "add", "table", "ip", "filter")

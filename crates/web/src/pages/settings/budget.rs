@@ -1,0 +1,176 @@
+//! Data budget: the provider's allowance, how this period is going, and the
+//! provider's own figure when it differs from Beacon's count.
+
+use beacon_proto::net::{Budget as BudgetConfig, BudgetState, BudgetStatus, ClientMsg, Reading};
+use leptos::html;
+use leptos::prelude::*;
+
+use crate::bind;
+use crate::fmt;
+use crate::motion::Spring;
+use crate::pages::devices::ago;
+use crate::store::store;
+use crate::ui::sheet::read;
+use crate::ui::{NumberField, Panel, Toggle};
+
+#[component]
+pub fn Budget() -> impl IntoView {
+    view! {
+        <Panel title="Data budget">
+            <p>
+                "If your provider gives you a set amount of data each month, Beacon counts what the whole line uses and warns you before it runs out."
+            </p>
+            <div>
+                <Toggle title="Data budget" about="Counts everything: devices, the router itself and the VPN." bind=bind!(budget.enabled) />
+            </div>
+            <div class="form wide">
+                <NumberField label="Allowance per month, GB" bind=bind!(budget.allowance_gb) />
+                <NumberField label="Day of the month it renews" bind=bind!(budget.reset_day) />
+                <NumberField label="Warn when this much is used, %" bind=bind!(budget.warn_percent) />
+            </div>
+            <div>
+                <Toggle
+                    title="Warn about a heavy day"
+                    about="When one day uses more than its share of what is left."
+                    bind=bind!(budget.pace)
+                />
+            </div>
+        </Panel>
+        <Show when=move || store().snap.with(|s| s.budget.is_some())>
+            <Period />
+            <Provider />
+        </Show>
+    }
+}
+
+/// What a budget's state is called on its tag.
+pub fn state_word(state: BudgetState) -> &'static str {
+    match state {
+        BudgetState::Fine => "On track",
+        BudgetState::Warn => "Running low",
+        BudgetState::Pace => "Heavy day",
+        BudgetState::Spent => "Used up",
+    }
+}
+
+/// The budget as last reported; all zeros while it is off.
+pub fn status() -> Memo<BudgetStatus> {
+    Memo::new(|_| store().snap.with(|s| s.budget.clone().unwrap_or_default()))
+}
+
+/// The share of the allowance used, as a spring for a meter.
+pub fn used_share(status: Memo<BudgetStatus>) -> Spring {
+    Spring::follow(0.0, "default", move || status.with(|b| fmt::fraction(b.used, b.allowance)))
+}
+
+/// Whole days from now until a moment, rounded up: "9 days".
+pub fn days_until(then: u64) -> String {
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    fmt::plural(then.saturating_sub(now).div_ceil(86_400) as usize, "day")
+}
+
+#[component]
+fn Period() -> impl IntoView {
+    let store = store();
+    let status = status();
+    let share = used_share(status);
+    let left = move || status.with(|b| fmt::size(b.allowance.saturating_sub(b.used)));
+    let source = move || {
+        status.with(|b| match &b.reading {
+            Some(reading) => format!("Your provider, {}", ago(reading.taken_at)),
+            None => "Beacon's own count".to_owned(),
+        })
+    };
+    // The line carries more than the devices: the router's own updates and
+    // lists, its containers, and whatever it carries for the VPN.
+    let router = move || {
+        store.snap.with(|s| {
+            let devices: u64 = s.devices.iter().map(|d| d.period.total()).sum();
+            fmt::size((s.internet.period_down + s.internet.period_up).saturating_sub(devices))
+        })
+    };
+    view! {
+        <Panel title="This period" tag=move || state_word(status.with(|b| b.state))>
+            <div class="meter" id="budget-bar">
+                <div class="meter-fill" style:transform=move || format!("scaleX({:.4})", share.get().clamp(0.0, 1.0))></div>
+            </div>
+            <dl class="facts" id="budget-facts">
+                <dt>"Used"</dt>
+                <dd>{move || status.with(|b| format!("{} of {} GB", fmt::gb(b.used), fmt::gb(b.allowance)))}</dd>
+                <dt>"Left"</dt>
+                <dd>{left}</dd>
+                <dt>"Renews"</dt>
+                <dd>{move || status.with(|b| format!("{}, in {}", fmt::day(b.renews), days_until(b.renews)))}</dd>
+                <dt>"Today"</dt>
+                <dd>{move || status.with(|b| fmt::size(b.today_used))}</dd>
+                <dt>"Today's share"</dt>
+                <dd>{move || status.with(|b| fmt::size(b.today_share))}</dd>
+                <dt>"Figure from"</dt>
+                <dd>{source}</dd>
+                <dt>"The router itself, apps and VPN"</dt>
+                <dd>{router}</dd>
+            </dl>
+        </Panel>
+    }
+}
+
+#[component]
+fn Provider() -> impl IntoView {
+    let store = store();
+    let remaining = NodeRef::<html::Input>::new();
+    let total = NodeRef::<html::Input>::new();
+    let renews = NodeRef::<html::Input>::new();
+    let use_figure = move |_| {
+        let most = f64::from(BudgetConfig::MAX_GB);
+        let gb = |input| {
+            let gb = read(input).replace(',', ".").parse::<f64>().ok()?;
+            (0.0..=most).contains(&gb).then_some(gb)
+        };
+        let (Some(left), Some(all)) = (gb(remaining), gb(total)) else {
+            store.say("Enter what is left and the allowance in GB, up to 100,000.");
+            return;
+        };
+        let bytes = |gb: f64| (gb * fmt::GB) as u64;
+        store.request(ClientMsg::SetReading {
+            reading: Reading {
+                remaining: bytes(left),
+                total: bytes(all),
+                renews_on: read(renews),
+                // The router's clock decides when it was given.
+                taken_at: 0,
+            },
+        });
+    };
+    let held = move || store.snap.with(|s| s.budget.as_ref().is_some_and(|b| b.reading.is_some()));
+    view! {
+        <Panel title="What your provider says">
+            <p>
+                "Your provider counts on its own, also while Beacon is off. Enter what its app or account page says, and Beacon goes by that until the period ends."
+            </p>
+            <div class="form wide">
+                <label class="field">
+                    <span class="field-label">"Left, GB"</span>
+                    <input node_ref=remaining id="reading-remaining" type="text" inputmode="decimal" autocomplete="off" />
+                </label>
+                <label class="field">
+                    <span class="field-label">"Allowance, GB"</span>
+                    <input node_ref=total id="reading-total" type="text" inputmode="decimal" autocomplete="off" />
+                </label>
+                <label class="field">
+                    <span class="field-label">"Renews on, if it says"</span>
+                    <input node_ref=renews id="reading-renews" type="date" />
+                </label>
+            </div>
+            <div class="actions">
+                <button class="primary small" type="button" data-act="reading-use" on:click=use_figure>
+                    "Use this figure"
+                </button>
+                <Show when=held>
+                    <button class="more" type="button" data-act="reading-forget" on:click=move |_| store.request(ClientMsg::ClearReading)>
+                        "Forget it"
+                    </button>
+                </Show>
+            </div>
+        </Panel>
+    }
+}

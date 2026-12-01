@@ -1,17 +1,20 @@
-//! What Beacon adds to the shared database: known devices, traffic history
-//! and earlier configurations.
+//! What Beacon adds to the shared database: known devices, traffic history,
+//! data used per day and earlier configurations.
 //!
 //! All SQL lives here and in `beacon_kit::db`.
 
 pub use beacon_kit::db::Db;
-use beacon_proto::net::{HistoryPoint, Revision};
+use std::collections::HashMap;
+
+use beacon_proto::net::{HistoryPoint, Revision, Used};
 use beacon_proto::Range;
 use rusqlite::{params, OptionalExtension};
 
 /// Schema changes, applied in order. Append; never edit one that has shipped.
-pub const MIGRATIONS: &[&str] = &[concat!(
-    beacon_kit::base_schema!(),
-    "
+pub const MIGRATIONS: &[&str] = &[
+    concat!(
+        beacon_kit::base_schema!(),
+        "
     CREATE TABLE devices (
         mac TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -35,7 +38,17 @@ pub const MIGRATIONS: &[&str] = &[concat!(
         config TEXT NOT NULL
     );
 "
-)];
+    ),
+    "
+    CREATE TABLE usage (
+        day INTEGER NOT NULL,     -- local date as YYYYMMDD
+        who TEXT NOT NULL,        -- hardware address, or 'line'
+        down INTEGER NOT NULL,
+        up INTEGER NOT NULL,
+        PRIMARY KEY (day, who)
+    ) WITHOUT ROWID;
+",
+];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
 const KEEP_REVISIONS: i64 = 50;
@@ -66,6 +79,12 @@ pub trait Store {
     fn add_revision(&self, time: u64, note: &str, config: &str);
     fn revisions(&self) -> Vec<Revision>;
     fn revision(&self, id: u64) -> Option<String>;
+    /// Sets what `who` used on `day` (YYYYMMDD) to these totals.
+    fn save_usage(&self, day: u32, who: &str, used: Used);
+    /// What each used from day `from` up to, not including, day `to`.
+    fn usage_between(&self, from: u32, to: u32) -> HashMap<String, Used>;
+    /// Forgets the days before `day`.
+    fn prune_usage(&self, day: u32);
 }
 
 impl Store for Db {
@@ -194,6 +213,41 @@ impl Store for Db {
         })
         .flatten()
     }
+
+    fn save_usage(&self, day: u32, who: &str, used: Used) {
+        self.run("save usage", |c| {
+            c.execute(
+                "INSERT INTO usage (day, who, down, up) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (day, who) DO UPDATE SET down = excluded.down, up = excluded.up",
+                params![day, who, used.down, used.up],
+            )
+        });
+    }
+
+    fn usage_between(&self, from: u32, to: u32) -> HashMap<String, Used> {
+        self.run("read usage", |c| {
+            let mut statement = c.prepare(
+                "SELECT who, SUM(down), SUM(up) FROM usage WHERE day >= ?1 AND day < ?2 GROUP BY who",
+            )?;
+            let rows = statement.query_map([from, to], |row| {
+                Ok((
+                    row.get(0)?,
+                    Used {
+                        down: row.get(1)?,
+                        up: row.get(2)?,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn prune_usage(&self, day: u32) {
+        self.run("prune usage", |c| {
+            c.execute("DELETE FROM usage WHERE day < ?1", [day])
+        });
+    }
 }
 
 #[cfg(test)]
@@ -235,6 +289,24 @@ mod tests {
         assert_eq!(list[0].note, "second");
         assert_eq!(db.revision(list[0].id).as_deref(), Some("{\"a\":1}"));
         assert_eq!(db.revision(999), None);
+    }
+
+    #[test]
+    fn usage_is_kept_per_day_and_summed_over_a_period() {
+        let db = Db::in_memory(MIGRATIONS);
+        let used = |down, up| Used { down, up };
+        db.save_usage(20261130, "line", used(10, 1));
+        // Saving today again replaces it: the totals are absolute.
+        db.save_usage(20261130, "line", used(30, 3));
+        db.save_usage(20261201, "line", used(5, 5));
+        db.save_usage(20261201, "aa:bb:cc:00:11:22", used(4, 2));
+        db.save_usage(20261217, "line", used(100, 100));
+        let period = db.usage_between(20261130, 20261217);
+        assert_eq!(period["line"], used(35, 8));
+        assert_eq!(period["aa:bb:cc:00:11:22"], used(4, 2));
+        assert_eq!(db.usage_between(20261201, 20261202).len(), 2);
+        db.prune_usage(20261201);
+        assert_eq!(db.usage_between(0, u32::MAX)["line"], used(105, 105));
     }
 
     #[test]

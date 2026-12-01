@@ -9,6 +9,14 @@ use crate::motion;
 use crate::store::store;
 use crate::ui::{Blob, Filters, Switch, Tag};
 
+/// How the list can be ordered; the figure on each row follows the order.
+const SORTS: [(&str, &str); 4] = [
+    ("name", "By name"),
+    ("now", "Using now"),
+    ("today", "Today"),
+    ("period", "This period"),
+];
+
 const FILTERS: [(&str, &str); 6] = [
     ("all", "All"),
     ("online", "Online"),
@@ -88,6 +96,7 @@ pub fn toggle_block(mac: &str) {
 pub fn Devices() -> impl IntoView {
     let store = store();
     let filter = RwSignal::new("all".to_owned());
+    let sort = RwSignal::new("name".to_owned());
     let query = RwSignal::new(String::new());
     let chips = Signal::derive(move || {
         store.snap.with(|snap| {
@@ -107,7 +116,8 @@ pub fn Devices() -> impl IntoView {
         let filter = filter.get();
         store.snap.with(|snap| {
             store.draft.with(|draft| {
-                snap.devices
+                let mut list: Vec<&Device> = snap
+                    .devices
                     .iter()
                     .filter(|d| matches(draft, d, &filter))
                     .filter(|d| {
@@ -116,11 +126,19 @@ pub fn Devices() -> impl IntoView {
                                 .iter()
                                 .any(|text| text.to_lowercase().contains(query.as_str()))
                     })
-                    .map(|d| d.mac.clone())
-                    .collect::<Vec<_>>()
+                    .collect();
+                // The server lists online devices first, then by name.
+                match sort.get().as_str() {
+                    "now" => list.sort_by(|a, b| b.down.total_cmp(&a.down)),
+                    "today" => list.sort_by_key(|d| std::cmp::Reverse(d.today.total())),
+                    "period" => list.sort_by_key(|d| std::cmp::Reverse(d.period.total())),
+                    _ => {}
+                }
+                list.into_iter().map(|d| d.mac.clone()).collect::<Vec<_>>()
             })
         })
     });
+    let sorts: Vec<(String, String)> = SORTS.iter().map(|(id, label)| ((*id).to_owned(), (*label).to_owned())).collect();
     let none_known = move || store.snap.with(|s| s.devices.is_empty());
     motion::FlipGroup::watch("dev-list", "data-device");
     view! {
@@ -138,13 +156,20 @@ pub fn Devices() -> impl IntoView {
                     />
                 </label>
             </div>
-            <div class="enter" style="--i:1">
+            <div class="chipsets enter" style="--i:1">
                 <Filters
                     label="Filter devices"
                     id="dev-filters"
                     options=chips
                     current=filter
                     pick=Callback::new(move |id: String| filter.set(id))
+                />
+                <Filters
+                    label="Order devices"
+                    id="dev-sort"
+                    options=sorts
+                    current=sort
+                    pick=Callback::new(move |id: String| sort.set(id))
                 />
             </div>
             <section class="panel tight enter" style="--i:2" aria-label="Device list">
@@ -155,7 +180,7 @@ pub fn Devices() -> impl IntoView {
                                 let mac = mac.clone();
                                 move || shown.with(|s| s.iter().position(|m| *m == mac).unwrap_or(0))
                             });
-                            view! { <DeviceRow mac=mac index=index /> }
+                            view! { <DeviceRow mac=mac index=index sort=sort /> }
                         }
                     </For>
                 </div>
@@ -174,7 +199,7 @@ pub fn Devices() -> impl IntoView {
 }
 
 #[component]
-fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>) -> impl IntoView {
+fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>, #[prop(into)] sort: Signal<String>) -> impl IntoView {
     let store = store();
     let device = Memo::new({
         let mac = mac.clone();
@@ -218,7 +243,16 @@ fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>) -> impl IntoView {
                 <Tag text="Blocked" kind="bad" />
             </Show>
             <Tag text=move || device.with(medium_word).to_owned() />
-            <span class="rate">{move || device.with(|d| if d.online { fmt::rate(d.down) } else { String::new() })}</span>
+            <span class="rate">
+                {move || {
+                    device.with(|d| match sort.get().as_str() {
+                        "today" => fmt::size(d.today.total()),
+                        "period" => fmt::size(d.period.total()),
+                        _ if d.online => fmt::rate(d.down),
+                        _ => String::new(),
+                    })
+                }}
+            </span>
             <Switch
                 label=move || format!("Internet access for {}", device.with(|d| d.name.clone()))
                 on=Signal::derive(move || !is_blocked.get())

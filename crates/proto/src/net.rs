@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -33,6 +33,7 @@ pub struct Config {
     pub ddns: Ddns,
     pub routes: Vec<Route>,
     pub devices: Vec<DeviceRule>,
+    pub budget: Budget,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +386,40 @@ pub struct Route {
     pub enabled: bool,
 }
 
+/// The provider's data allowance for each billing period.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Budget {
+    pub enabled: bool,
+    /// Gigabytes per period (1 GB = 2^30 bytes).
+    pub allowance_gb: u32,
+    /// Day of the month it renews, 1 to 31; a shorter month renews on its
+    /// last day. It also sets the period that devices' use is counted for
+    /// while the budget is off.
+    pub reset_day: u8,
+    /// Warn once this share of the allowance is used, 1 to 100.
+    pub warn_percent: u8,
+    /// Warn when a day uses more than its share of what is left.
+    pub pace: bool,
+}
+
+impl Budget {
+    /// The largest allowance Beacon takes, in GB, from the settings or the provider.
+    pub const MAX_GB: u32 = 100_000;
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget {
+            enabled: false,
+            allowance_gb: 0,
+            reset_day: 1,
+            warn_percent: 80,
+            pace: true,
+        }
+    }
+}
+
 /// How a device is connected or what infrastructure role it plays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -506,6 +541,26 @@ pub enum Medium {
     Unknown,
 }
 
+/// Bytes from and to the internet over some stretch of time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Used {
+    pub down: u64,
+    pub up: u64,
+}
+
+impl Used {
+    pub fn total(self) -> u64 {
+        self.down + self.up
+    }
+}
+
+impl std::ops::AddAssign for Used {
+    fn add_assign(&mut self, other: Used) {
+        self.down += other.down;
+        self.up += other.up;
+    }
+}
+
 /// Something on the network.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Device {
@@ -527,8 +582,12 @@ pub struct Device {
     /// Bytes per second right now.
     pub down: f64,
     pub up: f64,
-    /// Bytes since midnight.
-    pub today: u64,
+    /// Since midnight.
+    #[serde(default, deserialize_with = "used_or_total")]
+    pub today: Used,
+    /// Since the billing period began.
+    #[serde(default)]
+    pub period: Used,
     pub first_seen: u64,
     pub last_seen: u64,
     /// Joined and not looked at yet.
@@ -550,6 +609,11 @@ pub struct Internet {
     /// Bytes since midnight.
     pub today_down: u64,
     pub today_up: u64,
+    /// Bytes since the billing period began.
+    #[serde(default)]
+    pub period_down: u64,
+    #[serde(default)]
+    pub period_up: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -581,6 +645,56 @@ pub struct PeerStatus {
     pub today: u64,
 }
 
+/// What the provider says about the allowance, entered by the person or
+/// dropped in a file by a program that reads the provider's account page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reading {
+    /// Bytes left in this period.
+    pub remaining: u64,
+    /// Bytes the period allows in all.
+    pub total: u64,
+    /// The day it renews, as `YYYY-MM-DD`, or empty when not known.
+    pub renews_on: String,
+    /// When the provider gave the figure, in Unix seconds; 0 for now.
+    pub taken_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetState {
+    #[default]
+    Fine,
+    /// Past the warning share of the allowance.
+    Warn,
+    /// Today has used more than its share of what is left.
+    Pace,
+    /// The allowance is used up.
+    Spent,
+}
+
+/// Where the data budget stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BudgetStatus {
+    /// Bytes the period allows.
+    pub allowance: u64,
+    /// Bytes used this period.
+    pub used: u64,
+    /// When the period began and when it renews: local midnights, in Unix seconds.
+    pub period_start: u64,
+    pub renews: u64,
+    /// Bytes used today, and what today may use to make the rest last.
+    pub today_used: u64,
+    pub today_share: u64,
+    /// Today has used its share, the warning about a heavy day is on, and
+    /// the allowance is not used up. It holds until midnight.
+    pub heavy_day: bool,
+    pub state: BudgetState,
+    /// The provider's own figure, while it is the one in use.
+    pub reading: Option<Reading>,
+}
+
 /// Everything the page shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -594,6 +708,9 @@ pub struct Snapshot {
     pub peers: Vec<PeerStatus>,
     /// Problems that are true right now, worst first.
     pub alerts: Vec<Alert>,
+    /// `None` while the data budget is off.
+    #[serde(default)]
+    pub budget: Option<BudgetStatus>,
 }
 
 /// Where the draft stands against what is running.
@@ -789,6 +906,28 @@ pub enum ClientMsg {
         url: String,
     },
     TestNotify,
+    /// Use the provider's figure for the data budget.
+    SetReading {
+        reading: Reading,
+    },
+    /// Go back to Beacon's own count.
+    ClearReading,
+}
+
+/// `Device::today` was one number before it was split into down and up. A
+/// page served ahead of its server would otherwise drop every snapshot; the
+/// old total is kept, as if all of it were downloads.
+fn used_or_total<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Used, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Split(Used),
+        Total(u64),
+    }
+    Ok(match Either::deserialize(from)? {
+        Either::Split(used) => used,
+        Either::Total(down) => Used { down, up: 0 },
+    })
 }
 
 #[cfg(test)]
@@ -803,6 +942,34 @@ mod tests {
         assert_eq!(config.wan.mtu, 1500);
         assert_eq!(config.lan.address, "192.168.1.1");
         assert!(config.dhcp.enabled);
+        assert_eq!(config.budget, Budget::default());
+        assert!(!config.budget.enabled && config.budget.reset_day == 1);
+    }
+
+    #[test]
+    fn a_snapshot_from_an_older_server_still_loads() {
+        // Before the data budget: no budget, no period, and a device's use
+        // today as one number.
+        let json = r#"{"host":"router","uptime_secs":5,
+            "internet":{"up":true,"address":"","gateway":"","latency_ms":null,"loss":0.0,
+                "down":0.0,"up_rate":0.0,"today_down":10,"today_up":2},
+            "links":[],"devices":[{"mac":"aa:bb:cc:00:11:22","name":"tv","named":false,
+                "hostname":"tv","vendor":"","kind":"tv","ip":"","online":true,"medium":"cable",
+                "signal_dbm":null,"down":0.0,"up":0.0,"today":1234,"first_seen":0,
+                "last_seen":0,"is_new":false}],
+            "dns":{"queries":0,"blocked":0,"listed":0,"lists_updated":0},
+            "firewall":{"dropped":0,"connections":0},"peers":[],"alerts":[]}"#;
+        let snapshot: Snapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snapshot.internet.today_down, 10);
+        assert_eq!(snapshot.internet.period_down, 0);
+        assert_eq!(snapshot.devices[0].today.total(), 1234);
+        assert!(snapshot.budget.is_none());
+        // And today's shape goes round.
+        let mut snapshot = snapshot;
+        snapshot.devices[0].today = Used { down: 5, up: 1 };
+        let back: Snapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        assert_eq!(back.devices[0].today.total(), 6);
     }
 
     #[test]

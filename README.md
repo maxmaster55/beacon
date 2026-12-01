@@ -50,24 +50,30 @@ target/release/beacond           # http://127.0.0.1:8788
 Run it from the project root, or pass `--web`. To try it without touching
 anything real, add `--demo`: Beacon simulates a home network of ten devices.
 
+When `beacond` and the page are updated to a version that talks
+differently, an open page reloads itself to fetch the matching one. Pages
+opened before that check existed (before protocol version 2) cannot, and
+need one reload by hand after the update.
+
 The first visit sets a password. From another machine it also asks for the
 six-digit setup code `beacond` prints at start. There are four themes,
 Night being the dark one; until you pick, the page follows your system's
 light or dark setting.
 
 - **Overview.** Whether the internet is up, how fast it is going, latency,
-  what was used today, who is using the most right now, and each connection
-  the router has.
-- **Devices.** Everything that has joined, by name, maker and kind. Per
-  device: block it, reserve its address, give it a bedtime, limit its
-  speed, wake it. A device you have not seen before raises an alert.
+  what was used today and how much of the data budget is left, who is using
+  the most right now, and each connection the router has.
+- **Devices.** Everything that has joined, by name, maker and kind, and what
+  each used today and this billing period. Per device: block it, reserve
+  its address, give it a bedtime, limit its speed, wake it. A device you
+  have not seen before raises an alert.
 - **Firewall.** Port forwards, your own rules between zones (home,
   internet, guest, VPN, the router), and the built-in rules in words.
 - **Settings.** Internet (automatic, fixed address or PPPoE; MTU, IPv6),
   the home network and the addresses it hands out, DNS with blocklists and
   local names, Wi-Fi with a guest network, WireGuard VPN with QR codes,
-  fair sharing (SQM), a dynamic name, static routes, diagnostics, alerts,
-  backup and earlier versions.
+  fair sharing (SQM), a data budget, a dynamic name, static routes,
+  diagnostics, alerts, backup and earlier versions.
 - **Go anywhere.** Ctrl+K (Cmd+K) jumps to any device, page or section.
 
 ## Changes cannot lock you out
@@ -83,13 +89,15 @@ version you can load again.
 | What | How |
 | --- | --- |
 | Ports, bridges, addresses, WireGuard | Units in `/run/systemd/network`, then `networkctl reload` |
-| Firewall, NAT, forwards, per-device rules | One nftables table, `inet beacon`, replaced as a whole |
+| Firewall, NAT, forwards, per-device rules | The nftables table `inet beacon`, replaced as a whole |
+| Counting each device's downloads | The nftables table `bridge beacon_meter`, replaced as a whole. It is loaded after `inet beacon`, on its own: if the kernel refuses it, only the count is missing |
+| The modem on the home subnet | The nftables table `bridge beacon`, in that mode only |
 | DHCP, DNS, blocking | A `dnsmasq` that `beacond` runs and restarts if it dies |
 | Wi-Fi | A `hostapd` that `beacond` runs |
 | PPPoE | A `pppd` that `beacond` runs |
 | Fair sharing | `tc` with CAKE on the internet port and the home bridge |
 
-Beacon only ever touches its own table and its own units, so other rules on
+Beacon only ever touches its own tables and its own units, so other rules on
 the machine (Docker's, for one) stay as they are. The units live in `/run`,
 which is cleared at boot: remove Beacon and restart, and the machine is as
 it was. `beacond` puts the kept settings back each time it starts, so run
@@ -99,6 +107,51 @@ On a machine with Docker, Docker sets the kernel's forwarding policy to
 drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
 passes; its own table still decides what is allowed. Ports that Docker
 publishes stay reachable from the internet, as on any Docker host.
+
+## Data budget
+
+If your provider allows so much data a month, switch on Settings, Data
+budget. Beacon keeps what was used each day, and warns when a share of
+the allowance is gone, when it is all gone, and when one day uses more
+than its share of what is left. Each device's use this period is on its
+page and in the device list.
+
+What Beacon counts, in its own firewall rules:
+
+- **The line** is everything the router itself exchanges with the
+  internet: what it routes for home devices, its own updates and
+  blocklists, its containers, and the VPN.
+- **A device's upload** is what it sends out to the internet through the
+  router.
+- **A device's download** is what the router passes it from any address
+  outside the home and guest networks. That is mostly the internet, but
+  it also takes in what VPN devices and containers on the router send it.
+- With the modem on the home subnet, only IPv4 through Beacon is counted.
+  A device that uses the modem as its gateway, or IPv6 that the modem
+  hands out itself, is counted neither per device nor in the line.
+
+Beacon also cannot count while it is not running; it saves its count
+every half minute, so stopping it loses up to that much. The provider
+counts in its own way, so its figure is the one that matters, and it
+corrects the total. Enter what the provider's app or account page says
+under "What your provider says", and Beacon goes by that, plus what it
+counts from then on, until the period renews. A figure must be less than
+an hour old: what was used since the provider took it is not in it.
+
+A program can do the same: write the figure to `quota-reading.json` in
+Beacon's data folder (`/var/lib/beacon` as root). Beacon reads it within
+two seconds of it changing; one it cannot use says why in Activity. Write
+it to another name and rename it, so it is never read half written.
+
+```json
+{"remaining": 39996882944, "total": 150323855360, "renews_on": "2026-12-17", "taken_at": 1764540000}
+```
+
+`remaining` and `total` are bytes, `renews_on` is the day the allowance
+renews (or `""` when the provider does not say), and `taken_at` is when
+the provider gave the figure, in Unix seconds (`0` for now). A figure
+refused only because of the router's clock (taken in the future, or more
+than an hour ago) is tried again until the clock agrees.
 
 `beacond --render DIR` writes the files your settings turn into without
 applying anything; add `--config FILE` to render a settings export.
@@ -152,6 +205,7 @@ To reset a password, stop the server, run
 ```sh
 cargo test
 python3 scripts/check-net-rules.py    # firewall and DNS, with real traffic in namespaces
+python3 scripts/check-shared-subnet.py   # the same for a modem on the home subnet
 python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser
 python3 scripts/check-net-web.py --only motion   # just how lists and widgets move

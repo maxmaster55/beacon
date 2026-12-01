@@ -6,19 +6,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beacon_proto::net::{
-    Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
-    GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
+    BudgetState, Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot,
+    Tool, Used, GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
 };
 use beacon_proto::{Alert, Level};
 use chrono::{Datelike, Local, Timelike};
 
+use crate::budget::{self, gb};
 use crate::db::Store;
 use crate::observe::Observed;
+use crate::usage::Counter;
 use crate::{blocklist, render, validate, Shared};
 
 const OBSERVE_EVERY: Duration = Duration::from_secs(2);
 /// A history point is stored every this many observations.
 const SAMPLE_EVERY: u64 = 5;
+/// What was used is written to the database every this many observations,
+/// and when the day changes.
+const FLUSH_EVERY: u64 = 15;
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// Pings remembered for the loss figure: an hour's worth.
 const PINGS_KEPT: usize = 720;
@@ -60,22 +65,13 @@ impl Line {
 /// Counts since midnight from a counter that only grows, or restarts.
 #[derive(Default)]
 struct Daily {
-    last: u64,
+    counter: Counter,
     today: u64,
 }
 
 impl Daily {
-    fn take(&mut self, total: u64, primed: bool) -> u64 {
-        let delta = if total >= self.last {
-            total - self.last
-        } else {
-            total
-        };
-        self.last = total;
-        if primed {
-            self.today += delta;
-        }
-        delta
+    fn add(&mut self, total: u64) {
+        self.today += self.counter.take(total);
     }
 }
 
@@ -129,6 +125,7 @@ pub fn evaluate(
     tools: &[Tool],
     demo: bool,
     root: bool,
+    metered: bool,
 ) -> Vec<Alert> {
     let mut found = Vec::new();
     let mut add = |key: String, level: Level, text: String| {
@@ -168,6 +165,45 @@ pub fn evaluate(
             Level::Warn,
             "beacond is not running as root: it can show the network but not change it.".into(),
         );
+    }
+    if active && root && !metered {
+        add(
+            "meter".into(),
+            Level::Warn,
+            "Downloads are not being counted per device.".into(),
+        );
+    }
+    if let Some(budget) = &snapshot.budget {
+        let of = format!("{} of {}", gb(budget.used), gb(budget.allowance));
+        match budget.state {
+            BudgetState::Spent => add(
+                "budget".into(),
+                Level::Critical,
+                format!("The data budget is used up: {of}."),
+            ),
+            BudgetState::Warn => add(
+                "budget".into(),
+                Level::Warn,
+                format!(
+                    "{}% of the data budget is used: {of}.",
+                    u128::from(budget.used) * 100 / u128::from(budget.allowance)
+                ),
+            ),
+            BudgetState::Pace | BudgetState::Fine => {}
+        }
+        // Today's share stays the same all day, so this comes at most once
+        // a day and goes at midnight.
+        if budget.heavy_day {
+            add(
+                "budget:pace".into(),
+                Level::Warn,
+                format!(
+                    "Today has used {} of the data budget, more than its share of {}.",
+                    gb(budget.today_used),
+                    gb(budget.today_share)
+                ),
+            );
+        }
     }
     let missing = |name: &str| tools.iter().any(|tool| tool.name == name && !tool.found);
     let wanted = [
@@ -218,7 +254,11 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     };
     let started = Instant::now();
     let tools = shared.system.tools();
-    let (mut rx, mut tx, mut dropped) = (Daily::default(), Daily::default(), Daily::default());
+    let (mut line_down, mut line_up) = (Counter::default(), Counter::default());
+    // Where the line's totals last came from; a change of source is a new start.
+    let mut line_counted = None;
+    let mut dropped = Daily::default();
+    let mut reading_file = budget::ReadingFile::default();
     let mut day = 0;
     let mut tick: u64 = 0;
     let mut last = Instant::now();
@@ -227,6 +267,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     loop {
         let config = shared.stage.lock().unwrap().applied.clone();
         let mut seen: Observed = shared.system.observe(&config).await;
+        let metered = seen.metered;
         let dt = last.elapsed().as_secs_f64().max(0.001);
         last = Instant::now();
         let now = beacon_kit::now();
@@ -234,9 +275,22 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         let today = local.ordinal();
         if today != day {
             day = today;
-            (rx.today, tx.today, dropped.today) = (0, 0, 0);
+            dropped.today = 0;
         }
         roles(&mut seen.links, &config);
+
+        // The data budget's period, after any figure the provider left.
+        reading_file.poll(&shared);
+        let date = local.date_naive();
+        let (period, held) = budget::current(&shared, &config.budget, date);
+        if line_counted != Some(seen.line_counted) {
+            (line_down, line_up) = (Counter::default(), Counter::default());
+            line_counted = Some(seen.line_counted);
+        }
+        let line = Used {
+            down: line_down.take(seen.wan_rx),
+            up: line_up.take(seen.wan_tx),
+        };
 
         // Devices.
         // The pretend network is complete at once; a real one takes a while
@@ -247,10 +301,30 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             SETTLE_SECS
         };
         let settling = now.saturating_sub(born) < settle;
-        let (devices, update) = {
-            let mut registry = shared.registry.lock().unwrap();
-            let update = registry.update(&seen.hosts, now, dt, today, settling);
-            (registry.list(), update)
+        let update = shared
+            .registry
+            .lock()
+            .unwrap()
+            .update(&seen.hosts, now, dt, settling);
+        // The database is written with only `usage` held.
+        let (line_today, line_period) = {
+            let mut usage = shared.usage.lock().unwrap();
+            if usage.stale(date, period.start) {
+                usage.roll(&shared.db, date, period.start);
+            }
+            for (mac, used) in &update.used {
+                usage.add(mac, *used);
+            }
+            usage.add_line(line);
+            if tick % FLUSH_EVERY == 0 {
+                usage.flush(&shared.db);
+            }
+            usage.line()
+        };
+        let devices = {
+            let registry = shared.registry.lock().unwrap();
+            let usage = shared.usage.lock().unwrap();
+            registry.list(|mac| usage.of(mac))
         };
         for stored in &update.save {
             shared.db.save_device(stored);
@@ -261,9 +335,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
 
         // The internet connection.
         let primed = tick > 0;
-        let down = rx.take(seen.wan_rx, primed) as f64 / dt;
-        let up = tx.take(seen.wan_tx, primed) as f64 / dt;
-        dropped.take(seen.dropped, primed);
+        dropped.add(seen.dropped);
         let wan = seen
             .links
             .iter()
@@ -281,10 +353,12 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             gateway: String::new(),
             latency_ms,
             loss,
-            down: if primed { down } else { 0.0 },
-            up_rate: if primed { up } else { 0.0 },
-            today_down: rx.today,
-            today_up: tx.today,
+            down: line.down as f64 / dt,
+            up_rate: line.up as f64 / dt,
+            today_down: line_today.down,
+            today_up: line_today.up,
+            period_down: line_period.down,
+            period_up: line_period.up,
         };
         if render::active(&config) && was_up.is_some_and(|was| was != internet.up) {
             shared.emit(if internet.up {
@@ -390,12 +464,27 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             },
             peers,
             alerts: Vec::new(),
+            budget: budget::status(
+                &config.budget,
+                period,
+                held.as_ref(),
+                line_period.total(),
+                line_today.total(),
+                date,
+            ),
         };
         let root = match &shared.system {
             crate::system::System::Real(real) => real.is_root(),
             crate::system::System::Demo(_) => true,
         };
-        let found = evaluate(&snapshot, &config, &tools, shared.system.is_demo(), root);
+        let found = evaluate(
+            &snapshot,
+            &config,
+            &tools,
+            shared.system.is_demo(),
+            root,
+            metered,
+        );
         let (current, change) = shared.alerts.apply(found, now);
         for alert in &change.raised {
             // A new device already made an event when it joined.
@@ -644,7 +733,14 @@ mod tests {
             found: false,
         }];
         // Not set up yet: one calm note, no alarm about the internet.
-        let found = evaluate(&Snapshot::default(), &Config::default(), &tools, true, true);
+        let found = evaluate(
+            &Snapshot::default(),
+            &Config::default(),
+            &tools,
+            true,
+            true,
+            true,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(
             (found[0].key.as_str(), found[0].level),
@@ -660,7 +756,7 @@ mod tests {
             is_new: true,
             ..Device::default()
         });
-        let found = evaluate(&snapshot, &config, &tools, false, false);
+        let found = evaluate(&snapshot, &config, &tools, false, false, true);
         let keys: Vec<&str> = found.iter().map(|a| a.key.as_str()).collect();
         // Worst first.
         assert_eq!(
@@ -670,20 +766,77 @@ mod tests {
 
         snapshot.internet.up = true;
         snapshot.internet.loss = 35.0;
-        let found = evaluate(&snapshot, &config, &[], true, true);
+        let found = evaluate(&snapshot, &config, &[], true, true, true);
         assert!(found
             .iter()
             .any(|a| a.key == "loss" && a.text.contains("35%")));
     }
 
     #[test]
+    fn the_data_budget_and_the_meter_raise_alerts() {
+        use beacon_proto::net::BudgetStatus;
+        let mut config = router();
+        config.budget.enabled = true;
+        let mut snapshot = Snapshot::default();
+        snapshot.internet.up = true;
+        let keys = |snapshot: &Snapshot, config: &Config, metered: bool| -> Vec<(String, Level)> {
+            evaluate(snapshot, config, &[], false, true, metered)
+                .into_iter()
+                .filter(|a| a.key != "loss")
+                .map(|a| (a.key, a.level))
+                .collect()
+        };
+        assert!(keys(&snapshot, &config, true).is_empty());
+        assert_eq!(
+            keys(&snapshot, &config, false),
+            [("meter".to_owned(), Level::Warn)]
+        );
+
+        let gb = budget::GB;
+        snapshot.budget = Some(BudgetStatus {
+            allowance: 100 * gb,
+            used: 85 * gb,
+            today_used: 3 * gb,
+            today_share: 2 * gb,
+            heavy_day: true,
+            state: BudgetState::Warn,
+            ..BudgetStatus::default()
+        });
+        let found = evaluate(&snapshot, &config, &[], false, true, true);
+        assert_eq!(
+            found
+                .iter()
+                .map(|a| (a.key.as_str(), a.level))
+                .collect::<Vec<_>>(),
+            [("budget", Level::Warn), ("budget:pace", Level::Warn)]
+        );
+        assert!(found[0]
+            .text
+            .contains("85% of the data budget is used: 85.0 GB of 100.0 GB"));
+        // Without a heavy day, only the share used is said.
+        snapshot.budget.as_mut().unwrap().heavy_day = false;
+        assert_eq!(
+            keys(&snapshot, &config, true),
+            [("budget".to_owned(), Level::Warn)]
+        );
+        // Spent is critical.
+        let status = snapshot.budget.as_mut().unwrap();
+        status.used = 100 * gb;
+        status.state = BudgetState::Spent;
+        assert_eq!(
+            keys(&snapshot, &config, true),
+            [("budget".to_owned(), Level::Critical)]
+        );
+    }
+
+    #[test]
     fn daily_sums_survive_counter_resets() {
         let mut daily = Daily::default();
         // The first reading only sets the starting point.
-        assert_eq!(daily.take(1000, false), 1000);
+        daily.add(1000);
         assert_eq!(daily.today, 0);
-        daily.take(1500, true);
-        daily.take(200, true);
+        daily.add(1500);
+        daily.add(200);
         assert_eq!(daily.today, 700);
     }
 
