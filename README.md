@@ -50,6 +50,11 @@ target/release/beacond           # http://127.0.0.1:8788
 Run it from the project root, or pass `--web`. To try it without touching
 anything real, add `--demo`: Beacon simulates a home network of ten devices.
 
+When `beacond` and the page are updated to a version that talks
+differently, an open page reloads itself to fetch the matching one. Pages
+opened before that check existed (before protocol version 2) cannot, and
+need one reload by hand after the update.
+
 The first visit sets a password. From another machine it also asks for the
 six-digit setup code `beacond` prints at start. There are four themes,
 Night being the dark one; until you pick, the page follows your system's
@@ -106,17 +111,32 @@ publishes stay reachable from the internet, as on any Docker host.
 ## Data budget
 
 If your provider allows so much data a month, switch on Settings, Data
-budget. Beacon counts the whole line in its own firewall rules (every
-device, the router itself, its containers and the VPN), keeps what was
-used each day, and warns when a share of the allowance is gone, when it
-is all gone, and when one day uses more than its share of what is left.
-Each device's use this period is on its page and in the device list.
+budget. Beacon keeps what was used each day, and warns when a share of
+the allowance is gone, when it is all gone, and when one day uses more
+than its share of what is left. Each device's use this period is on its
+page and in the device list.
 
-Beacon cannot count while it is not running, and the provider counts in
-its own way, so its figure is the one that matters. Enter what the
-provider's app or account page says under "What your provider says", and
-Beacon goes by that, plus what it counts from then on, until the period
-renews.
+What Beacon counts, in its own firewall rules:
+
+- **The line** is everything the router itself exchanges with the
+  internet: what it routes for home devices, its own updates and
+  blocklists, its containers, and the VPN.
+- **A device's upload** is what it sends out to the internet through the
+  router.
+- **A device's download** is what the router passes it from any address
+  outside the home and guest networks. That is mostly the internet, but
+  it also takes in what VPN devices and containers on the router send it.
+- With the modem on the home subnet, only IPv4 through Beacon is counted.
+  A device that uses the modem as its gateway, or IPv6 that the modem
+  hands out itself, is counted neither per device nor in the line.
+
+Beacon also cannot count while it is not running; it saves its count
+every half minute, so stopping it loses up to that much. The provider
+counts in its own way, so its figure is the one that matters, and it
+corrects the total. Enter what the provider's app or account page says
+under "What your provider says", and Beacon goes by that, plus what it
+counts from then on, until the period renews. A figure must be less than
+an hour old: what was used since the provider took it is not in it.
 
 A program can do the same: write the figure to `quota-reading.json` in
 Beacon's data folder (`/var/lib/beacon` as root). Beacon reads it within
@@ -129,7 +149,9 @@ it to another name and rename it, so it is never read half written.
 
 `remaining` and `total` are bytes, `renews_on` is the day the allowance
 renews (or `""` when the provider does not say), and `taken_at` is when
-the provider gave the figure, in Unix seconds (`0` for now).
+the provider gave the figure, in Unix seconds (`0` for now). A figure
+refused only because of the router's clock (taken in the future, or more
+than an hour ago) is tried again until the clock agrees.
 
 `beacond --render DIR` writes the files your settings turn into without
 applying anything; add `--config FILE` to render a settings export.

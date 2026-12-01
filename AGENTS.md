@@ -21,7 +21,8 @@ sh scripts/deploy-web.sh                          # copy the page to the running
   `user@host:/folder`, not committed). It copies only the page, so
   `beacond` keeps running. A change to `crates/beacond`, `crates/kit` or
   the messages in `crates/proto` needs the server rebuilt and restarted on
-  the router as well.
+  the router as well. Bump `net::VERSION` when a message changes shape:
+  an open page whose version differs reloads itself, once.
 - Never edit the `?v=dev` in `web/index.html`. The deploy script replaces
   it with a hash of the files, which is what makes browsers fetch them.
 - Commit and push to `origin/main` when a change is done and checked.
