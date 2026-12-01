@@ -1,7 +1,7 @@
 //! Data budget: the provider's allowance, how this period is going, and the
 //! provider's own figure when it differs from Beacon's count.
 
-use beacon_proto::net::{Budget as BudgetConfig, BudgetState, BudgetStatus, ClientMsg, Reading};
+use beacon_proto::net::{Budget as BudgetConfig, BudgetAction, BudgetState, BudgetStatus, ClientMsg, Reading};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -11,7 +11,7 @@ use crate::motion::Spring;
 use crate::pages::devices::ago;
 use crate::store::store;
 use crate::ui::sheet::read;
-use crate::ui::{NumberField, Panel, Toggle};
+use crate::ui::{Choice, NumberField, Panel, Toggle};
 
 #[component]
 pub fn Budget() -> impl IntoView {
@@ -36,6 +36,7 @@ pub fn Budget() -> impl IntoView {
                 />
             </div>
         </Panel>
+        <RunsLow />
         <Show when=move || store().snap.with(|s| s.budget.is_some())>
             <Period />
             <Provider />
@@ -110,6 +111,46 @@ fn Period() -> impl IntoView {
                 <dt>"The router itself, apps and VPN"</dt>
                 <dd>{router}</dd>
             </dl>
+        </Panel>
+    }
+}
+
+/// What happens, besides the alerts, when the allowance runs low.
+#[component]
+fn RunsLow() -> impl IntoView {
+    let store = store();
+    let action = bind!(budget.action).memo();
+    let holding = move || store.snap.with(|s| s.budget.as_ref().is_some_and(|b| b.holding));
+    view! {
+        <Panel title="When it runs low" tag=move || if holding() { "Holding back" } else { "Full speed" }>
+            <p>
+                "Once the allowance is used up, or a day has used its share (with the heavy-day warning on), Beacon can do more than warn. It lifts again at midnight, or when the period renews."
+            </p>
+            <Choice
+                label="When it runs low"
+                bind=bind!(budget.action)
+                options=&[("alert", "Only warn"), ("slow", "Slow devices down"), ("block", "Cut chosen devices off")]
+            />
+            <Show when=move || action.get() == BudgetAction::Slow>
+                <Choice
+                    label="Which devices"
+                    bind=bind!(budget.everyone)
+                    options=&[("false", "Those chosen on their page"), ("true", "Every device but those with no limit")]
+                />
+                <div class="form wide">
+                    <NumberField label="Speed for each, Mb/s" bind=bind!(budget.slow_mbit) />
+                </div>
+            </Show>
+            <Show when=move || action.get() == BudgetAction::Block>
+                <p class="note">"Only devices chosen on their page are cut off; never every device. Home and the router stay reachable."</p>
+            </Show>
+            <Show when=holding>
+                <div class="actions">
+                    <button class="primary small" type="button" data-act="budget-release" on:click=move |_| store.request(ClientMsg::ReleaseBudget)>
+                        "Full speed until midnight"
+                    </button>
+                </div>
+            </Show>
         </Panel>
     }
 }
