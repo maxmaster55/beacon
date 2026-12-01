@@ -143,12 +143,21 @@ pub fn discard(shared: &Shared) {
     broadcast(shared);
 }
 
+/// Makes the system match `config`. Whatever happened, the rules may have
+/// been reloaded, which empties the sets of devices held back, so they are
+/// sent again on the next observation.
+async fn apply_system(shared: &Shared, config: &Config) -> Result<Vec<String>, String> {
+    let result = shared.system.apply(config).await;
+    *shared.enforced_sent.lock().unwrap() = None;
+    result
+}
+
 /// Puts the saved configuration on the system when the server starts, so
 /// the router routes after a reboot without anyone opening the page.
 pub async fn start(shared: &Arc<Shared>) {
     let config = shared.stage.lock().unwrap().applied.clone();
     let _guard = shared.applying.lock().await;
-    match shared.system.apply(&config).await {
+    match apply_system(shared, &config).await {
         Ok(_) => {}
         Err(message) => beacon_kit::log!("the saved settings were not applied: {message}"),
     }
@@ -173,9 +182,9 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
             changes.join("; "),
         )
     };
-    if let Err(message) = shared.system.apply(&draft).await {
+    if let Err(message) = apply_system(shared, &draft).await {
         // Whatever half-happened, put the earlier settings back.
-        let _ = shared.system.apply(&previous).await;
+        let _ = apply_system(shared, &previous).await;
         return Err(format!(
             "That could not be applied, so the earlier settings are still in place. {message}"
         ));
@@ -193,7 +202,6 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
         });
         stage.generation
     };
-    *shared.enforced_sent.lock().unwrap() = None;
     broadcast(shared);
     let shared = shared.clone();
     tokio::spawn(async move {
@@ -261,11 +269,10 @@ async fn go_back(shared: &Arc<Shared>, why: &str, only: Option<u64>) -> Result<(
         stage.applied = pending.previous.clone();
         pending.previous
     };
-    let result = shared.system.apply(&previous).await;
+    let result = apply_system(shared, &previous).await;
     if let Some(path) = &shared.config_file {
         crate::config_file::write(path, &previous)?;
     }
-    *shared.enforced_sent.lock().unwrap() = None;
     shared.emit(why);
     broadcast(shared);
     result

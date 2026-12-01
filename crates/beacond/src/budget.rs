@@ -22,7 +22,7 @@ use crate::Shared;
 /// One gigabyte, as Beacon and its page write sizes.
 pub const GB: u64 = 1 << 30;
 /// The provider's figure in use, as JSON in `meta`.
-const HELD_KEY: &str = "quota_reading";
+const FIGURE_KEY: &str = "quota_reading";
 /// The modification time of the reading file last taken, so a restart does
 /// not take it again.
 const FILE_SEEN_KEY: &str = "quota_file_seen";
@@ -257,30 +257,32 @@ pub fn gb(bytes: u64) -> String {
 
 /// The provider's figure from the last run, if one was given.
 pub fn load(db: &crate::db::Db) -> Option<Figure> {
-    db.get(HELD_KEY)
+    db.get(FIGURE_KEY)
         .and_then(|json| serde_json::from_str(&json).ok())
 }
 
-/// Stores the figure, or forgets it. Called with `shared.reading` held, so
+/// Stores the figure, or forgets it. Called with `shared.reading` locked, so
 /// that nothing changes it in between.
-fn keep(shared: &Shared, slot: &mut Option<Figure>, held: Option<Figure>) {
-    let json = held
+fn keep(shared: &Shared, slot: &mut Option<Figure>, figure: Option<Figure>) {
+    let json = figure
         .as_ref()
-        .map(|held| serde_json::to_string(held).expect("readings serialise"))
+        .map(|figure| serde_json::to_string(figure).expect("readings serialise"))
         .unwrap_or_default();
-    shared.db.set(HELD_KEY, &json);
-    *slot = held;
+    shared.db.set(FIGURE_KEY, &json);
+    *slot = figure;
 }
 
-/// The period today is in, and whether `held` is in force in it. A figure
+/// The period today is in, and whether `figure` is in force in it. A figure
 /// is for one period: it is in force only while today's period starts on
 /// the day the figure's did, so it stops counting once that period ends or
 /// the renewal day is moved.
-fn period_with(reset_day: u8, held: Option<&Figure>, today: NaiveDate) -> (Period, bool) {
-    let renews = held.and_then(|held| parse_day(&held.reading.renews_on));
+fn period_with(reset_day: u8, figure: Option<&Figure>, today: NaiveDate) -> (Period, bool) {
+    let renews = figure.and_then(|figure| parse_day(&figure.reading.renews_on));
     let now = period(reset_day, renews, today);
-    match held {
-        Some(held) if held.start != day_key(now.start) => (period(reset_day, None, today), false),
+    match figure {
+        Some(figure) if figure.start != day_key(now.start) => {
+            (period(reset_day, None, today), false)
+        }
         Some(_) => (now, true),
         None => (now, false),
     }
@@ -291,9 +293,9 @@ fn period_with(reset_day: u8, held: Option<&Figure>, today: NaiveDate) -> (Perio
 /// for a while (before it is set at boot, say) must not lose it. The next
 /// figure, or Forget it, replaces it.
 pub fn current(shared: &Shared, budget: &Budget, today: NaiveDate) -> (Period, Option<Figure>) {
-    let held = shared.reading.lock().unwrap();
-    let (period, in_force) = period_with(budget.reset_day, held.as_ref(), today);
-    (period, held.clone().filter(|_| in_force))
+    let figure = shared.reading.lock().unwrap();
+    let (period, in_force) = period_with(budget.reset_day, figure.as_ref(), today);
+    (period, figure.clone().filter(|_| in_force))
 }
 
 /// Uses the provider's figure from now on. Says what was done, or why not.
@@ -318,12 +320,12 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal>
     // `used` is at most 100,000 GB and the count is clamped, so this
     // cannot overflow.
     let adjust = used as i64 - counted.min(i64::MAX as u64) as i64;
-    let held = Figure {
+    let figure = Figure {
         reading,
         start: day_key(period.start),
         adjust,
     };
-    keep(shared, &mut shared.reading.lock().unwrap(), Some(held));
+    keep(shared, &mut shared.reading.lock().unwrap(), Some(figure));
     shared.emit(text.clone());
     if let Some(renews) = renews {
         if renewal_in(renews.year(), renews.month(), budget.reset_day) != renews {
@@ -456,9 +458,13 @@ pub fn enforce(
     match config.budget.action {
         BudgetAction::Alert => {}
         BudgetAction::Slow => {
+            // An access point would slow every device behind it as one, so
+            // "every device" leaves it out unless it was chosen itself.
+            let access_point =
+                |mac: &str| rule(mac).is_some_and(|rule| rule.role == DeviceRole::Ap);
             held.slowed = macs
                 .into_iter()
-                .filter(|mac| config.budget.everyone || chosen(mac))
+                .filter(|mac| chosen(mac) || (config.budget.everyone && !access_point(mac)))
                 .filter(|mac| !rule(mac).is_some_and(|rule| rule.unlimited))
                 .collect();
         }
@@ -469,9 +475,25 @@ pub fn enforce(
     held
 }
 
+/// Whether the budget's holds were said to have begun, so a restart during
+/// a hold does not say it again.
+const ANNOUNCED_KEY: &str = "budget_holds_announced";
+
+/// True when whether the budget holds devices back has changed since it
+/// was last said, and notes that it now has been.
+pub fn holds_changed(db: &crate::db::Db, held: &Enforced) -> bool {
+    let now = if held.is_empty() { "0" } else { "1" };
+    let said = db.get(ANNOUNCED_KEY).unwrap_or_else(|| "0".into());
+    if said == now {
+        return false;
+    }
+    db.set(ANNOUNCED_KEY, now);
+    true
+}
+
 /// What to say when the data budget starts or stops holding devices back.
 pub fn news(config: &Config, status: Option<&BudgetStatus>, held: &Enforced) -> String {
-    let Some(status) = status.filter(|status| status.holding) else {
+    let Some(status) = status.filter(|status| status.holding && !held.is_empty()) else {
         return "The data budget no longer holds devices back.".into();
     };
     let (why, until) = if status.state == BudgetState::Spent {
@@ -580,7 +602,7 @@ mod tests {
 
     #[test]
     fn a_figure_lapses_when_its_period_ends_or_the_renewal_day_moves() {
-        let held = |renews_on: &str, start| Figure {
+        let figure = |renews_on: &str, start| Figure {
             reading: Reading {
                 remaining: 1,
                 total: 2,
@@ -591,7 +613,7 @@ mod tests {
             adjust: 0,
         };
         // The provider said it renews on the 17th.
-        let dated = held("2026-12-17", 20261117);
+        let dated = figure("2026-12-17", 20261117);
         let (found, still) = period_with(1, Some(&dated), date(2026, 12, 16));
         assert!(still);
         assert_eq!(found, span(date(2026, 11, 17), date(2026, 12, 17)));
@@ -599,7 +621,7 @@ mod tests {
         assert!(!still);
         assert_eq!(found, span(date(2026, 12, 1), date(2027, 1, 1)));
         // Without a date it follows the renewal day.
-        let undated = held("", 20261101);
+        let undated = figure("", 20261101);
         assert!(period_with(1, Some(&undated), date(2026, 11, 30)).1);
         assert!(!period_with(1, Some(&undated), date(2026, 12, 1)).1);
         assert!(!period_with(17, Some(&undated), date(2026, 11, 30)).1);
@@ -720,7 +742,7 @@ mod tests {
         };
         let today = date(2026, 11, 21);
         // The provider said 30 GB of 140 were used when Beacon had counted 25.
-        let held = Figure {
+        let figure = Figure {
             reading: Reading {
                 remaining: 110 * GB,
                 total: 140 * GB,
@@ -731,16 +753,16 @@ mod tests {
             adjust: 5 * GB as i64,
         };
         let span = period(1, None, today);
-        let status = status(&budget, span, Some(&held), 27 * GB, 2 * GB, today, false).unwrap();
+        let status = status(&budget, span, Some(&figure), 27 * GB, 2 * GB, today, false).unwrap();
         assert_eq!((status.allowance, status.used), (140 * GB, 32 * GB));
-        assert_eq!(status.reading, Some(held.reading.clone()));
+        assert_eq!(status.reading, Some(figure.reading.clone()));
         // Beacon counted more than the provider: never below nothing.
-        let held = Figure {
+        let figure = Figure {
             adjust: -30 * GB as i64,
-            ..held
+            ..figure
         };
         assert_eq!(
-            super::status(&budget, span, Some(&held), 10 * GB, 0, today, false)
+            super::status(&budget, span, Some(&figure), 10 * GB, 0, today, false)
                 .unwrap()
                 .used,
             0
@@ -750,10 +772,10 @@ mod tests {
             reading: Reading {
                 remaining: 0,
                 total: u64::MAX,
-                ..held.reading.clone()
+                ..figure.reading.clone()
             },
             adjust: i64::MAX,
-            ..held
+            ..figure
         };
         let status =
             super::status(&budget, span, Some(&huge), u64::MAX, u64::MAX, today, false).unwrap();
@@ -850,6 +872,13 @@ mod tests {
         // Everyone but the unlimited and the modem.
         assert_eq!(enforce(&config).slowed, [TV, LAPTOP]);
         assert!(enforce(&config).paused.is_empty());
+        // An access point is not "everyone"; chosen, it is held.
+        config.rule_mut(LAPTOP).role = DeviceRole::Ap;
+        assert_eq!(enforce(&config).slowed, [TV]);
+        config.rule_mut(LAPTOP).hold = true;
+        assert_eq!(enforce(&config).slowed, [TV, LAPTOP]);
+        config.rule_mut(LAPTOP).hold = false;
+        config.rule_mut(LAPTOP).role = DeviceRole::Auto;
 
         config.budget.action = BudgetAction::Block;
         // Even if it were asked to, Block takes only the chosen.
@@ -901,5 +930,25 @@ mod tests {
             news(&config, None, &held),
             "The data budget no longer holds devices back."
         );
+        // Holding nobody is not news of a hold.
+        assert_eq!(
+            news(&config, Some(&status), &Enforced::default()),
+            "The data budget no longer holds devices back."
+        );
+    }
+
+    #[test]
+    fn a_hold_is_announced_once_even_across_a_restart() {
+        let db = crate::db::Db::in_memory(crate::db::MIGRATIONS);
+        let held = Enforced {
+            paused: Vec::new(),
+            slowed: vec!["a".into()],
+        };
+        assert!(!holds_changed(&db, &Enforced::default()));
+        assert!(holds_changed(&db, &held));
+        // The same hold on the next tick, or after a restart: not news.
+        assert!(!holds_changed(&db, &held));
+        assert!(holds_changed(&db, &Enforced::default()));
+        assert!(!holds_changed(&db, &Enforced::default()));
     }
 }

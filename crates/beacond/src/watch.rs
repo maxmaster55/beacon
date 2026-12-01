@@ -169,7 +169,7 @@ pub fn evaluate(
     if active && root && !metered {
         // The meter also holds downloads to their limits; say what is lost.
         let limited = config.qos.default_limit_mbit > 0
-            || config.budget.action == BudgetAction::Slow
+            || (config.budget.enabled && config.budget.action == BudgetAction::Slow)
             || config.devices.iter().any(|rule| rule.own_limit().is_some());
         add(
             "meter".into(),
@@ -268,7 +268,6 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut line_counted = None;
     let mut dropped = Daily::default();
     let mut reading_file = budget::ReadingFile::default();
-    let mut was_holding = false;
     let mut day = 0;
     let mut tick: u64 = 0;
     let mut last = Instant::now();
@@ -459,10 +458,8 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         );
         let spared = budget::spared(&config, &devices, &seen.links);
         let mut enforced = budget::enforce(&config, status.as_ref(), &devices, &spared);
-        let holding = status.as_ref().is_some_and(|status| status.holding);
-        if holding != was_holding {
+        if budget::holds_changed(&shared.db, &enforced) {
             shared.emit(budget::news(&config, status.as_ref(), &enforced));
-            was_holding = holding;
         }
         // Bedtimes, by the clock, are paused the same way.
         enforced
@@ -470,10 +467,15 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             .extend(asleep(&config, local.hour() * 60 + local.minute()));
         enforced.paused.sort();
         enforced.paused.dedup();
-        let changed = shared.enforced_sent.lock().unwrap().as_ref() != Some(&enforced);
-        if changed {
-            shared.system.set_enforced(&enforced).await;
-            *shared.enforced_sent.lock().unwrap() = Some(enforced.clone());
+        if render::active(&config) {
+            // Not while settings are being applied: a reload in between would
+            // empty the sets after they were filled.
+            let _applying = shared.applying.lock().await;
+            let changed = shared.enforced_sent.lock().unwrap().as_ref() != Some(&enforced);
+            // Recorded only once the firewall has them, so a failure is tried again.
+            if changed && shared.system.set_enforced(&enforced).await {
+                *shared.enforced_sent.lock().unwrap() = Some(enforced.clone());
+            }
         }
         for device in &mut devices {
             device.held = enforced.held(&device.mac);

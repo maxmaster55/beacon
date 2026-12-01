@@ -186,11 +186,11 @@ pub const CHANNELS_2G: [u16; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 /// The 5 GHz channels that need no radar detection.
 pub const CHANNELS_5G: [u16; 8] = [36, 40, 44, 48, 149, 153, 157, 161];
 
-/// Checks `config` and returns it tidied (trimmed, hardware addresses in
-/// lower case, empty device rules dropped), or the first problem found.
 /// The fastest a speed limit may be, in Mb/s: beyond it, it is no limit.
 const MAX_MBIT: u32 = 10_000;
 
+/// Checks `config` and returns it tidied (trimmed, hardware addresses in
+/// lower case, empty device rules dropped), or the first problem found.
 pub fn check(mut config: Config) -> Result<Config, String> {
     // ---- Internet ----
     let wan = &mut config.wan;
@@ -599,6 +599,15 @@ pub fn check(mut config: Config) -> Result<Config, String> {
                 return Err(format!("{ip} is reserved for two devices."));
             }
             rule.fixed_ip = ip.to_string();
+        }
+        // A rule written by hand, for a limit say, may leave the bedtime
+        // out: it gets the usual times.
+        let usual = DeviceRule::new(&rule.mac);
+        if rule.bed_from.is_empty() {
+            rule.bed_from = usual.bed_from;
+        }
+        if rule.bed_to.is_empty() {
+            rule.bed_to = usual.bed_to;
         }
         if !clock_ok(&rule.bed_from) || !clock_ok(&rule.bed_to) {
             return Err("Bedtime needs times like 23:00.".into());
@@ -1187,6 +1196,25 @@ mod tests {
         })
         .unwrap_err()
         .contains("never for every device"));
+    }
+
+    #[test]
+    fn a_device_rule_may_leave_its_bedtime_out() {
+        let config: Config = serde_json::from_str(
+            r#"{"wan":{"iface":"enp1s0"},"lan":{"ifaces":["enp2s0"]},"devices":[{"mac":"AA:BB:CC:00:11:22","hold":true}]}"#,
+        )
+        .unwrap();
+        let config = check(config).unwrap();
+        let rule = &config.devices[0];
+        assert!(rule.hold && !rule.bedtime);
+        assert_eq!(
+            (rule.bed_from.as_str(), rule.bed_to.as_str()),
+            ("23:00", "07:00")
+        );
+        // Times that are given must still be times.
+        let mut config = config;
+        config.devices[0].bed_from = "late".into();
+        assert!(check(config).unwrap_err().contains("23:00"));
     }
 
     #[test]

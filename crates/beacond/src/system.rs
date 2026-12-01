@@ -58,11 +58,17 @@ impl System {
         }
     }
 
-    /// Replaces the devices held back for now: paused and slowed.
-    pub async fn set_enforced(&self, enforced: &Enforced) {
+    /// Replaces the devices held back for now: paused and slowed. True when
+    /// the main table took them: the pauses and upload limits. The meter's
+    /// half, download slowing, may still have failed; the meter alert says
+    /// when the meter is missing.
+    pub async fn set_enforced(&self, enforced: &Enforced) -> bool {
         match self {
             System::Real(real) => real.set_enforced(enforced).await,
-            System::Demo(demo) => demo.set_enforced(enforced),
+            System::Demo(demo) => {
+                demo.set_enforced(enforced);
+                true
+            }
         }
     }
 
@@ -522,8 +528,9 @@ impl Real {
         output("nft", &["-c", "-f", &rules]).await?;
         output("nft", &["-f", &rules]).await?;
         log.push(format!("nft -f {rules}"));
-        // Counting must never take the firewall down: a meter the kernel
-        // refuses is logged, and the count says it is missing.
+        // Counting and download limits must never take the firewall down:
+        // a meter the kernel refuses is logged, and the meter alert says
+        // downloads are neither counted nor limited.
         let meter = self.run.join("meter.nft");
         let loaded = match write(&meter, &rendered.meter, false) {
             Ok(()) => output("nft", &["-f", &meter.to_string_lossy()]).await,
@@ -714,18 +721,24 @@ impl Real {
         Ok(())
     }
 
-    async fn set_enforced(&self, enforced: &Enforced) {
+    async fn set_enforced(&self, enforced: &Enforced) -> bool {
         if !self.root {
-            return;
+            // Nothing can be held back; there is nothing to try again.
+            return true;
         }
         let (main, meter) = render::enforced(enforced);
-        for (name, script) in [("enforced.nft", main), ("enforced-meter.nft", meter)] {
+        let mut loaded = [false; 2];
+        for (done, (name, script)) in loaded
+            .iter_mut()
+            .zip([("enforced.nft", main), ("enforced-meter.nft", meter)])
+        {
             let file = self.run.join(name);
-            if write(&file, &script, false).is_ok() {
-                // Fails harmlessly while the table does not exist.
-                let _ = output("nft", &["-f", &file.to_string_lossy()]).await;
-            }
+            *done = write(&file, &script, false).is_ok()
+                && output("nft", &["-f", &file.to_string_lossy()])
+                    .await
+                    .is_ok();
         }
+        loaded[0]
     }
 
     async fn supervise(&self) -> Vec<&'static str> {
