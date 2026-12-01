@@ -12,6 +12,9 @@ use a program that is not on PATH.
 """
 import json, os, shutil, socket, struct, subprocess, sys, tempfile, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import checklib  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
 BEACOND = os.path.join(TARGET, "debug", "beacond")
@@ -209,20 +212,11 @@ def main():
     check("the per-device download meter loads, twice",
           done.returncode == 0 and sh(NFT, "-f", meter, check_=False).returncode == 0, done.stderr.strip()[:300])
 
-    def elements(family, table, name):
-        root = json.loads(sh(NFT, "-j", "list", "set", family, table, name).stdout)
-        return {e["elem"]["val"]: e["elem"]["counter"]["bytes"]
-                for item in root["nftables"] for e in item.get("set", {}).get("elem", [])}
-
     def downloads():
-        return elements("bridge", "beacon_meter", "acct_down").get(PC_MAC, 0)
-
-    def counters():
-        root = json.loads(sh(NFT, "-j", "list", "counters", "table", "inet", "beacon").stdout)
-        return {item["counter"]["name"]: item["counter"] for item in root["nftables"] if "counter" in item}
+        return checklib.downloads(NFT).get(PC_MAC, 0)
 
     connect(pc, "203.0.113.1", 9000)
-    down, up = downloads(), elements("inet", "beacon", "acct_up").get(PC_MAC, 0)
+    down, up = downloads(), checklib.uploads(NFT).get(PC_MAC, 0)
     check("downloads are counted per device, by hardware address", down > 0, str(down))
     check("uploads are counted per device, by hardware address", up > 0, str(up))
     router = subprocess.Popen([sys.executable, "-c", SERVER, "8788"], stdout=subprocess.PIPE, text=True)
@@ -234,7 +228,7 @@ def main():
           f"{down} -> {downloads()}")
     connect(provider, "203.0.113.7", 8096)
     check("a connection from the internet to a forwarded port is the device's download", downloads() > down)
-    line = counters()
+    line = checklib.counters(NFT)
     check("the whole line is counted both ways",
           line["line_down"]["bytes"] > 0 and line["line_up"]["bytes"] > 0, str(line))
     check("what the firewall drops is counted", line["wan_dropped"]["packets"] > 0, str(line))

@@ -15,6 +15,7 @@ spec=importlib.util.spec_from_file_location('rules',ROOT/'scripts/check-net-rule
 rules=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rules)
 sh,Ns,check=rules.sh,rules.Ns,rules.check
+checklib=rules.checklib
 WIFI_MAC='02:00:00:00:00:60'
 
 def main():
@@ -32,15 +33,6 @@ def main():
         for knob in ('bridge-nf-call-iptables','bridge-nf-call-ip6tables','bridge-nf-call-arptables'):
             p=Path('/proc/sys/net/bridge')/knob
             if p.exists():p.write_text('0')
-    def downloads():
-        root=json.loads(sh(rules.NFT,'-j','list','set','bridge','beacon_meter','acct_down').stdout)
-        return {e['elem']['val']:e['elem']['counter']['bytes'] for item in root['nftables'] for e in item.get('set',{}).get('elem',[])}
-    def uploads():
-        root=json.loads(sh(rules.NFT,'-j','list','set','inet','beacon','acct_up').stdout)
-        return {e['elem']['val']:e['elem']['counter']['bytes'] for item in root['nftables'] for e in item.get('set',{}).get('elem',[])}
-    def line_down():
-        root=json.loads(sh(rules.NFT,'-j','list','counters','table','inet','beacon').stdout)
-        return next(i['counter']['bytes'] for i in root['nftables'] if i.get('counter',{}).get('name')=='line_down')
     def pair(a,b,ns):
         sh('ip','link','add',a,'type','veth','peer','name',b)
         sh('ip','link','set',b,'netns',ns.pid)
@@ -85,12 +77,13 @@ def main():
             daemons.append(server);server.stdout.readline()
         check('AP-side client reaches internet through Beacon and the modem',rules.connect(ap,'203.0.113.1',9000)=='203.0.113.2')
         check('modem Wi-Fi-side client also reaches internet through Beacon',rules.connect(wifi,'203.0.113.1',9000)=='203.0.113.2')
-        down,up=downloads(),uploads()
+        down,up=checklib.downloads(rules.NFT),checklib.uploads(rules.NFT)
         for label,mac in (('AP-side','02:00:00:00:00:50'),('modem Wi-Fi-side',WIFI_MAC)):
             check(label+' client downloads and uploads are counted by hardware address',down.get(mac,0)>0 and up.get(mac,0)>0,f'{down} {up}')
-        check('the line total is the sum of what the devices downloaded',line_down()==sum(down.values()),f'{line_down()} {down}')
+        line_down=checklib.counters(rules.NFT)['line_down']['bytes']
+        check('the line total is the sum of what the devices downloaded',line_down==sum(down.values()),f'{line_down} {down}')
         check('both Wi-Fi sides communicate directly in one subnet',rules.connect(wifi,'10.10.10.50',8000)=='10.10.10.60')
-        check('traffic between the two sides is not counted',downloads()==down,f'{down} -> {downloads()}')
+        check('traffic between the two sides is not counted',checklib.downloads(rules.NFT)==down,f'{down} -> {checklib.downloads(rules.NFT)}')
         daemon=subprocess.Popen([rules.DNSMASQ,'--no-daemon','--conf-file='+str(work/'out/dnsmasq.conf')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         daemons.append(daemon);time.sleep(.5)
         check('shared-subnet DNS starts and resolves the router',daemon.poll() is None and rules.dns('10.10.10.254','router.lan')=='10.10.10.254')

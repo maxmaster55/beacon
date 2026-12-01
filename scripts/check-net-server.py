@@ -15,6 +15,7 @@ import argparse
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -84,15 +85,28 @@ def run(port, data):
     status = budget(ws, lambda b: b["reading"])
     check("and the budget follows it from then on", status and status["allowance"] == 300 * GB
           and 0 <= status["used"] - 100 * GB < GB and status["reading"]["taken_at"] > 0, status)
-    ws.send({"type": "set_reading", "reading": {"remaining": 301 * GB, "total": 300 * GB}})
-    error = ws.of("error")
-    check("a figure that makes no sense is refused with the reason", error and "cannot be more" in error["text"], error)
-    staged(ws)
-    reading = {"remaining": 50 * GB, "total": 150 * GB, "renews_on": "", "taken_at": int(time.time()) - 3600}
+    for reading, why in [({"remaining": 301 * GB, "total": 300 * GB}, "cannot be more"),
+                         ({"remaining": 0, "total": 1 << 63}, "not a limit"),
+                         ({"remaining": 1, "total": 2, "taken_at": int(time.time()) - 7200}, "more than an hour old")]:
+        ws.send({"type": "set_reading", "reading": reading})
+        error = ws.of("error")
+        check(f"a figure that cannot be used is refused with the reason: {why}", error and why in error["text"], error)
+        staged(ws)
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    status = budget(ws, lambda b: True)
+    check("and the figure in use stays", status and status["allowance"] == 300 * GB, status)
+    reading = {"remaining": 50 * GB, "total": 150 * GB, "renews_on": "", "taken_at": int(time.time()) - 600}
     path = os.path.join(data, "demo", "quota-reading.json")
-    with open(path + ".new", "w") as f:
-        json.dump(reading, f)
-    os.replace(path + ".new", path)
+
+    def leave(reading):
+        with open(path + ".new", "w") as f:
+            json.dump(reading, f)
+        os.replace(path + ".new", path)
+
+    leave({**reading, "taken_at": int(time.time()) - 7200})
+    event = ws.wait(lambda m: m["type"] == "event" and "quota-reading.json was not used yet" in m["text"], 6)
+    check("a figure left in the data folder that is too old says why, and waits", event is not None and "hour old" in event["text"], event)
+    leave(reading)
     status = budget(ws, lambda b: b["allowance"] == 150 * GB)
     check("a figure left in the data folder is picked up", status and status["reading"] == reading, status)
 
@@ -204,10 +218,11 @@ def run(port, data):
     check("loading the export makes it the draft", back is not None)
     ws.send({"type": "import", "json": "{not json"})
     check("something that is not settings is refused", "not Beacon settings" in (ws.of("error") or {}).get("text", ""))
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
     return cookie, ws.wait(lambda m: m["type"] == "snapshot", 4)
 
 
-def after_restart(port, cookie, before):
+def after_restart(port, cookie, before, saved):
     ws = Socket(port, cookie)
     check("the session survives a restart", ws.status == 101, ws.status)
     now = staged(ws)
@@ -217,11 +232,17 @@ def after_restart(port, cookie, before):
     ws.send({"type": "revisions"})
     check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 1)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"], 8)
-    # What was counted since the last save, at most half a minute, is lost.
+    # What was counted since the last save, at most half a minute, is lost;
+    # what was saved comes back.
     check("the period's use and the provider's figure survive a restart",
           snap and snap["budget"]["reading"] == before["budget"]["reading"]
-          and snap["internet"]["period_down"] >= 0.95 * before["internet"]["period_down"],
-          snap and (snap["internet"]["period_down"], before["internet"]["period_down"]))
+          and 0 < saved <= snap["internet"]["period_down"], snap and (saved, snap["internet"]["period_down"]))
+
+
+def saved_line(db):
+    """The line's downloads as the database has them, this period and before."""
+    with sqlite3.connect(db) as conn:
+        return conn.execute("SELECT COALESCE(SUM(down), 0) FROM usage WHERE who = 'line'").fetchone()[0]
 
 
 def main():
@@ -244,11 +265,17 @@ def main():
         try:
             time.sleep(0.8)
             cookie, before = run(port, os.path.join(tmp, "data"))
+            # Use is saved every half minute: wait for a save to restart after.
+            db = os.path.join(tmp, "data", "demo", "beacon.db")
+            deadline = time.time() + 40
+            while saved_line(db) == 0 and time.time() < deadline:
+                time.sleep(1)
+            saved = saved_line(db)
             server.terminate()
             server.wait()
             server = subprocess.Popen(command, stderr=log, env=env)
             time.sleep(0.8)
-            after_restart(port, cookie, before)
+            after_restart(port, cookie, before, saved)
         finally:
             server.terminate()
             server.wait()

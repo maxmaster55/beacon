@@ -39,6 +39,23 @@ PROBE = r"""
   const MODE = "__MODE__";
   // Keep the real session/protocol, but control snapshot timing for motion checks.
   const feed = { snapshot: null, frozen: false, send: null };
+  if (MODE === "version") {
+    // Pretend the server speaks an older protocol than this page, and that
+    // the page has already reloaded once for it. (The reload itself would
+    // end the screenshot this check is driven by.)
+    sessionStorage.setItem("beacon-reloaded-for", "1");
+    const handler = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
+    Object.defineProperty(WebSocket.prototype, "onmessage", {
+      get: handler.get,
+      set(callback) {
+        handler.set.call(this, (event) => {
+          const message = JSON.parse(event.data);
+          if (message.type === "hello") message.version = 1;
+          callback(new MessageEvent("message", { data: JSON.stringify(message) }));
+        });
+      }
+    });
+  }
   if (MODE === "motion") {
     const handler = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
     Object.defineProperty(WebSocket.prototype, "onmessage", {
@@ -97,6 +114,13 @@ PROBE = r"""
 
   const main = async () => {
     const start = __START__;
+    if (MODE === "version") {
+      await login();
+      const said = await until(() => /different versions/.test($("#toast-text").textContent), 8000);
+      await rep("a page that already reloaded for another version stays, and says why", said && !$("#shell").hidden, $("#toast-text").textContent);
+      await send("done", {});
+      return;
+    }
     if (MODE === "motion") {
       await login();
       await until(() => feed.snapshot);
@@ -551,6 +575,7 @@ def main():
 
     plan = [
         ("motion", (1360, 1500)),
+        ("version", (1360, 900)),
         ("tour", (1360, 1240)),
         ("overview", (1360, 1500)),
         ("night-overview", (1360, 1500)),

@@ -1,6 +1,7 @@
 """What the check scripts share: a WebSocket client, an HTTP helper, a free
-port, and a small server the browser probe reports to."""
-import base64, http.client, http.server, json, os, socket, struct, sys, threading, time
+port, a small server the browser probe reports to, and readers for the
+counters Beacon's rules keep."""
+import base64, http.client, http.server, json, os, socket, struct, subprocess, sys, threading, time
 
 PASSWORD = "correct horse battery"
 failed = 0
@@ -146,6 +147,33 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def nft_json(nft, *args):
+    done = subprocess.run([nft, "-j", *args], capture_output=True, text=True, check=True)
+    return json.loads(done.stdout)["nftables"]
+
+
+def counted(nft, family, table, name):
+    """Bytes per element of a counting set, as beacond reads them."""
+    return {e["elem"]["val"]: e["elem"]["counter"]["bytes"]
+            for item in nft_json(nft, "list", "set", family, table, name) for e in item.get("set", {}).get("elem", [])}
+
+
+def downloads(nft):
+    """Each device's downloads, by hardware address."""
+    return counted(nft, "bridge", "beacon_meter", "acct_down")
+
+
+def uploads(nft):
+    """Each device's uploads, by hardware address."""
+    return counted(nft, "inet", "beacon", "acct_up")
+
+
+def counters(nft):
+    """The named counters of the main table, by name."""
+    return {item["counter"]["name"]: item["counter"]
+            for item in nft_json(nft, "list", "counters", "table", "inet", "beacon") if "counter" in item}
 
 
 
