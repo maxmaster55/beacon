@@ -480,6 +480,24 @@ PROBE = r"""
     $('[data-act="discard"]').click();
     await wait(300);
 
+    // Beacon's own login to the provider: asked for, kept, and then it says how it went.
+    $('[data-set="budget.provider.kind"][data-value="we"]').click();
+    await rep("choosing a WE login asks for the account first", await until(() => $("#sheet").open && $("#provider-number")), $("#sheet-body").textContent);
+    $("#provider-number").value = "0223456789";
+    $("#provider-password").value = "not-a-real-secret";
+    $("#sheet-ok").click();
+    const secret = () => $('[data-path="budget.provider.password"]');
+    await rep("then the login is in the draft, its password hidden", await until(() => /3 changes are/.test(barText()) && secret() && secret().type === "password"), barText());
+    $('[data-act="apply"]').click();
+    await until(() => /Keep these settings/.test(barText()));
+    $('[data-act="keep"]').click();
+    await until(() => bar().hidden || barText() === "");
+    const loginLine = () => $("#provider-login") ? $("#provider-login").textContent : "";
+    await rep("the panel says when the provider's figure was read", await until(() => /Read from your provider a moment ago\. Next login around/.test(loginLine())
+      && /Your provider/.test($("#budget-facts").textContent), 15000), loginLine());
+    $('[data-act="reading-fetch"]').click();
+    await rep("fetching again so soon is refused, saying when", await until(() => /try again in 15 minutes/.test($("#toast-text").textContent)), $("#toast-text").textContent);
+
     // Limits: the house default, and what the budget does when it runs low.
     await go("settings/sharing");
     type($('[data-path="qos.default_limit_mbit"]'), "20");

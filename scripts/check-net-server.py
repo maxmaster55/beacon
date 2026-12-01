@@ -7,8 +7,9 @@ Usage, from the project root, after `cargo build -p beacond` and
     python3 scripts/check-net-server.py [--beacond PATH]
 
 Covers login, the draft, apply with its countdown, keep, the automatic
-undo, the data budget and the provider's figure, what survives a restart,
-and that the VPN key never leaves the server. Needs only python3.
+undo, the data budget and the provider's figure, the demo's stand-in for
+a login to the provider, what survives a restart, and that the VPN key
+never leaves the server. Needs only python3.
 """
 
 import argparse
@@ -31,6 +32,8 @@ Socket, request, free_port, check, PASSWORD = base.Socket, base.request, base.fr
 
 TV = "a8:23:fe:91:0c:5e"
 GB = 1 << 30
+# A made-up login: the demo never contacts the provider.
+LOGIN = {"kind": "we", "number": "0223456789", "password": "not-a-real-secret"}
 
 
 def staged(ws, want=lambda s: True, timeout=10.0):
@@ -60,7 +63,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 3
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 4
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -110,6 +113,31 @@ def run(port, data):
     leave(reading)
     status = budget(ws, lambda b: b["allowance"] == 150 * GB)
     check("a figure left in the data folder is picked up", status and status["reading"] == reading, status)
+
+    # ---- Beacon's own login to the provider ------------------------------------
+    config = staged(ws)["draft"]
+    set_draft(ws, {**config, "budget": {**config["budget"], "provider": {**LOGIN, "number": "12345"}}})
+    error = ws.of("error")
+    check("a WE login needs a landline number", error and "landline" in error["text"], error)
+    staged(ws)
+    config["budget"]["provider"] = LOGIN
+    set_draft(ws, config)
+    now = staged(ws, lambda s: s["changes"])
+    check("the login is described without its password", now and now["changes"] == [
+        "Login to the provider's account: none to WE", "Number of the provider's account: none to 0223456789",
+        "Password of the provider's account changed"], now and now["changes"])
+    ws.send({"type": "apply"})
+    staged(ws, lambda s: s["confirm"] is not None)
+    ws.send({"type": "keep"})
+    staged(ws, lambda s: s["confirm"] is None)
+    status = budget(ws, lambda b: b["login"] and b["login"]["fetched_at"], 20)
+    login = status and status["login"]
+    check("the demo simulates the provider's figure after a login changes", status and status["reading"]
+          and status["reading"]["total"] == 250 * GB and status["reading"]["remaining"] == 181 * GB + GB // 4
+          and login["problem"] == "" and login["next_at"] == login["attempted_at"] + 6 * 3600, status)
+    ws.send({"type": "fetch_reading"})
+    error = ws.of("error")
+    check("fetching again within 15 minutes is refused, saying when", error and "try again in 15 minutes" in error["text"], error)
 
     first = staged(ws)
     config = first["draft"]
@@ -268,13 +296,22 @@ def after_restart(port, cookie, before, saved):
     snap = ws.wait(lambda m: m["type"] == "snapshot" and any(d["name"] == "Living-room TV" for d in m["devices"]), 8)
     check("device names survive a restart", snap is not None)
     ws.send({"type": "revisions"})
-    check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 2)
+    check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 3)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"], 8)
     # What was counted since the last save, at most half a minute, is lost;
     # what was saved comes back.
     check("the period's use and the provider's figure survive a restart",
           snap and snap["budget"]["reading"] == before["budget"]["reading"]
           and 0 < saved <= snap["internet"]["period_down"], snap and (saved, snap["internet"]["period_down"]))
+    # Past the first try's short wait after a start: a restart does not log in again so soon.
+    time.sleep(8)
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"] and m["budget"]["login"], 8)
+    check("a restart does not log in to the provider again within 15 minutes",
+          snap and snap["budget"]["login"]["attempted_at"] == before["budget"]["login"]["attempted_at"] > 0,
+          snap and snap["budget"]["login"])
+    hello = ws.of("hello")
+    check("the provider's password is in no event", hello and LOGIN["password"] not in json.dumps(hello["events"]))
 
 
 def listening(port, seconds=20):

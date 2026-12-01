@@ -1,7 +1,9 @@
 //! Data budget: the provider's allowance, how this period is going, and the
 //! provider's own figure when it differs from Beacon's count.
 
-use beacon_proto::net::{Budget as BudgetConfig, BudgetAction, BudgetState, BudgetStatus, ClientMsg, Reading};
+use beacon_proto::net::{
+    Budget as BudgetConfig, BudgetAction, BudgetState, BudgetStatus, ClientMsg, LoginStatus, ProviderKind, Reading,
+};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -10,8 +12,8 @@ use crate::fmt;
 use crate::motion::Spring;
 use crate::pages::devices::ago;
 use crate::store::store;
-use crate::ui::sheet::read;
-use crate::ui::{Choice, NumberField, Panel, Toggle};
+use crate::ui::sheet::{read, SheetText};
+use crate::ui::{Choice, NumberField, Panel, TextField, Toggle};
 
 #[component]
 pub fn Budget() -> impl IntoView {
@@ -161,6 +163,57 @@ fn RunsLow() -> impl IntoView {
     }
 }
 
+/// Asks for the account's number and password before choosing a provider
+/// without them: the draft is refused until it has both.
+fn ask_provider(kind: &str) -> bool {
+    let store = store();
+    let login = store.draft.with_untracked(|d| d.budget.provider.clone());
+    if kind != "we" || !(login.number.is_empty() || login.password.is_empty()) {
+        return false;
+    }
+    let (number, password) = (NodeRef::<html::Input>::new(), NodeRef::<html::Input>::new());
+    store.sheet.ask(
+        "WE account",
+        "Use it",
+        false,
+        move || {
+            view! {
+                <p>"The number and password you use on my.te.eg. Beacon logs in with them every six hours to read what is left."</p>
+                <div class="form">
+                    <SheetText label="Landline number with area code" id="provider-number" node_ref=number value=login.number.clone() placeholder="0223456789" numeric=true required=true />
+                    <SheetText label="Password" id="provider-password" node_ref=password secret=true required=true />
+                </div>
+            }
+        },
+        move || {
+            let number = read(number);
+            // A password is taken as typed, spaces and all.
+            let password = password.get_untracked().map(|i| i.value()).unwrap_or_default();
+            store.edit(|draft| {
+                draft.budget.provider.kind = ProviderKind::We;
+                draft.budget.provider.number = number;
+                draft.budget.provider.password = password;
+            });
+        },
+    );
+    true
+}
+
+/// How Beacon's login to the provider is going, in a sentence or two.
+fn login_words(login: &LoginStatus) -> String {
+    let next = match login.next_at {
+        0 => "Beacon will not log in again until the number or password changes.".to_owned(),
+        at => format!("Next login around {}.", fmt::day_time(at)),
+    };
+    if !login.problem.is_empty() {
+        format!("{} Last tried {}. {next}", login.problem, ago(login.attempted_at))
+    } else if login.fetched_at > 0 {
+        format!("Read from your provider {}. {next}", ago(login.fetched_at))
+    } else {
+        format!("Not read from your provider yet. {next}")
+    }
+}
+
 /// Cutting off is only ever for chosen devices: choosing it sets that too,
 /// so the draft stays valid whatever slowing was set to.
 fn block_only_chosen(action: &str) -> bool {
@@ -202,11 +255,37 @@ fn Provider() -> impl IntoView {
         });
     };
     let held = move || store.snap.with(|s| s.budget.as_ref().is_some_and(|b| b.reading.is_some()));
+    let kind = bind!(budget.provider.kind).memo();
+    let login = move || store.snap.with(|s| s.budget.as_ref().and_then(|b| b.login.as_ref().map(login_words)));
+    let logs_in = move || store.snap.with(|s| s.budget.as_ref().is_some_and(|b| b.login.is_some()));
     view! {
         <Panel title="What your provider says">
             <p>
                 "Your provider counts on its own, also while Beacon is off. Enter what its app or account page says, and Beacon goes by that until the period ends."
             </p>
+            <Choice
+                label="Read it from"
+                bind=bind!(budget.provider.kind)
+                options=&[("none", "What I enter here"), ("we", "My WE account")]
+                ask=ask_provider
+            />
+            <Show when=move || kind.get() == ProviderKind::We>
+                <div class="form wide">
+                    <TextField label="Landline number with area code" bind=bind!(budget.provider.number) placeholder="0223456789" />
+                    <TextField label="Password, as on my.te.eg" bind=bind!(budget.provider.password) secret=true />
+                </div>
+                <p class="note">
+                    "Beacon logs in to your WE account shortly after it starts and every six hours, and goes by what it reads there. WE's login is unofficial: it can ask for a captcha or change without notice, and then Beacon tries again later."
+                </p>
+            </Show>
+            <Show when=logs_in>
+                <p class="note" id="provider-login" role="status">{login}</p>
+                <div class="actions">
+                    <button class="more" type="button" data-act="reading-fetch" on:click=move |_| store.request(ClientMsg::FetchReading)>
+                        "Fetch now"
+                    </button>
+                </div>
+            </Show>
             <div class="form wide">
                 <label class="field">
                     <span class="field-label">"Left, GB"</span>

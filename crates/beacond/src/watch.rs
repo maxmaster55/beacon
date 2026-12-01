@@ -447,7 +447,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         };
 
         // The data budget, and whom it holds back.
-        let status = budget::status(
+        let mut status = budget::status(
             &config.budget,
             period,
             figure.as_ref(),
@@ -456,6 +456,9 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             date,
             budget::released(&shared.db, date),
         );
+        if let Some(status) = &mut status {
+            status.login = shared.login.status.lock().unwrap().clone();
+        }
         let spared = budget::spared(&config, &devices, &seen.links);
         let mut enforced = budget::enforce(&config, status.as_ref(), &devices, &spared);
         if budget::holds_changed(&shared.db, &enforced) {

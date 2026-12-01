@@ -9,7 +9,7 @@ use beacon_proto::Level;
 
 use crate::db::Store;
 use crate::validate::{mac_norm, name_ok, vpn_net};
-use crate::{budget, keys, render, stage, watch, Shared, NOTIFY_KEY};
+use crate::{budget, keys, provider, render, stage, watch, Shared, NOTIFY_KEY};
 
 fn notice(text: impl Into<String>) -> Vec<ServerMsg> {
     vec![ServerMsg::Notice { text: text.into() }]
@@ -133,6 +133,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
                 "Full speed until midnight. The data budget holds devices back again tomorrow if it is still low.",
             ))
         }
+        ClientMsg::FetchReading => provider::fetch_now(shared).map(notice),
         ClientMsg::ClearReading => {
             budget::clear_reading(shared);
             Ok(notice("The data budget follows Beacon's own count again."))

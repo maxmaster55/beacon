@@ -235,6 +235,8 @@ pub fn status(
         reading: figure.map(|figure| figure.reading.clone()),
         holding,
         released,
+        // The login's own loop knows how it is going.
+        login: None,
     })
 }
 
