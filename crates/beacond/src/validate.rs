@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use beacon_proto::net::{Band, Budget, BudgetAction, Config, DeviceRule, Proto, WanMode, Zone};
+use beacon_proto::net::{
+    Band, Budget, BudgetAction, Config, DeviceRule, Proto, ProviderKind, WanMode, Zone,
+};
 
 /// An IPv4 network: address and prefix length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -545,6 +547,27 @@ pub fn check(mut config: Config) -> Result<Config, String> {
             );
         }
     }
+    let provider = &mut config.budget.provider;
+    provider.number = provider.number.trim().to_owned();
+    match provider.kind {
+        ProviderKind::None => {}
+        ProviderKind::We => {
+            // A landline with its area code: 02 and eight digits in Cairo,
+            // 0 and two digits and seven elsewhere.
+            let number = &provider.number;
+            if !(9..=11).contains(&number.len())
+                || !number.starts_with('0')
+                || !number.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("Data budget: enter the WE landline number with its area code, digits only, such as 0223456789.".into());
+            }
+            if provider.password.is_empty() || provider.password.chars().any(char::is_control) {
+                return Err(
+                    "Data budget: enter the password of the WE account, as on my.te.eg.".into(),
+                );
+            }
+        }
+    }
     let budget = &config.budget;
     if budget.enabled && !(1..=Budget::MAX_GB).contains(&budget.allowance_gb) {
         return Err("Data budget: enter the allowance in GB, from 1 to 100,000.".into());
@@ -950,6 +973,24 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
         &a.slow_mbit,
         &b.slow_mbit,
     );
+    let (a, b) = (&a.provider, &b.provider);
+    if a.kind != b.kind {
+        let word = |kind: ProviderKind| match kind {
+            ProviderKind::None => "none",
+            ProviderKind::We => "WE",
+        };
+        d.0.push(format!(
+            "Login to the provider's account: {} to {}",
+            word(a.kind),
+            word(b.kind)
+        ));
+    }
+    d.text("Number of the provider's account", &a.number, &b.number);
+    d.secret(
+        "Password of the provider's account",
+        &a.password,
+        &b.password,
+    );
 
     d.list(
         "Route",
@@ -1029,7 +1070,7 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use beacon_proto::net::{Forward, Peer};
+    use beacon_proto::net::{Forward, Peer, ProviderLogin};
 
     pub fn sample() -> Config {
         let mut config = Config::default();
@@ -1148,6 +1189,40 @@ mod tests {
         // Off, it needs no allowance; the renewal day still sets the period.
         let mut config = sample();
         config.budget.reset_day = 31;
+        check(config).unwrap();
+    }
+
+    #[test]
+    fn a_we_login_needs_a_landline_and_a_password() {
+        let with = |number: &str, password: &str| {
+            let mut config = sample();
+            config.budget.provider = ProviderLogin {
+                kind: ProviderKind::We,
+                number: number.into(),
+                password: password.into(),
+            };
+            check(config)
+        };
+        let config = with(" 0223456789 ", "secret").unwrap();
+        assert_eq!(config.budget.provider.number, "0223456789");
+        with("034567891", "secret").unwrap();
+        for number in [
+            "",
+            "223456789",
+            "02-2345678",
+            "02234567890123",
+            "٠٢٢٣٤٥٦٧٨٩",
+        ] {
+            assert!(
+                with(number, "secret").unwrap_err().contains("landline"),
+                "{number}"
+            );
+        }
+        assert!(with("0223456789", "").unwrap_err().contains("password"));
+        assert!(with("0223456789", "a\nb").unwrap_err().contains("password"));
+        // Without a provider, nothing is asked for.
+        let mut config = sample();
+        config.budget.provider.number = "whatever".into();
         check(config).unwrap();
     }
 
@@ -1280,6 +1355,11 @@ mod tests {
         new.budget.action = BudgetAction::Slow;
         new.budget.everyone = true;
         new.budget.slow_mbit = 4;
+        new.budget.provider = ProviderLogin {
+            kind: ProviderKind::We,
+            number: "0223456789".into(),
+            password: "a provider secret".into(),
+        };
         new.qos.default_limit_mbit = 20;
         let rule = new.rule_mut("aa:bb:cc:00:11:22");
         rule.limit_mbit = 8;
@@ -1301,6 +1381,9 @@ mod tests {
                 "When the data budget runs low: only warn to slow devices down",
                 "Held back when the data budget runs low: chosen devices to every device",
                 "Speed when the data budget runs low, Mb/s: 2 to 4",
+                "Login to the provider's account: none to WE",
+                "Number of the provider's account: none to 0223456789",
+                "Password of the provider's account changed",
                 "Door camera: internet blocked",
                 "Door camera: speed limit: the house default to 8 Mb/s down, 2 Mb/s up",
                 "Door camera: held back when the data budget runs low switched on",
@@ -1308,6 +1391,7 @@ mod tests {
         );
         // The secret itself is never in the text.
         assert!(!lines.join(" ").contains("a new secret"));
+        assert!(!lines.join(" ").contains("a provider secret"));
         assert!(changes(&old, &old, &|m| m.to_owned()).is_empty());
     }
 

@@ -14,9 +14,13 @@ axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 tower-http = { version = "0.6", features = ["fs"] }
 rusqlite = { version = "0.42", features = ["bundled", "fallible_uint"] }
-ureq = "3"
+# Cookies: a login to the provider's account keeps its session in them.
+ureq = { version = "3", features = ["cookies"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
+# The provider login signs its requests with HMAC-SHA512.
+hmac = "0.12"
+sha2 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

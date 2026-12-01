@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -411,6 +411,29 @@ pub struct Budget {
     pub everyone: bool,
     /// For `Slow`: each held device's speed, each way.
     pub slow_mbit: u32,
+    /// A login to the provider's account, for Beacon to read the figure itself.
+    pub provider: ProviderLogin,
+}
+
+/// Which provider's account Beacon logs in to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// No login: the figure is entered by hand or left in a file.
+    #[default]
+    None,
+    /// WE (Telecom Egypt), through the my.te.eg account page.
+    We,
+}
+
+/// The provider account Beacon reads the remaining allowance from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderLogin {
+    pub kind: ProviderKind,
+    /// The account's number; for WE, the landline with its area code.
+    pub number: String,
+    pub password: String,
 }
 
 /// What the data budget does when it runs low.
@@ -442,6 +465,7 @@ impl Default for Budget {
             action: BudgetAction::Alert,
             everyone: false,
             slow_mbit: 2,
+            provider: ProviderLogin::default(),
         }
     }
 }
@@ -758,6 +782,23 @@ pub struct BudgetStatus {
     pub holding: bool,
     /// Someone asked for full speed until midnight.
     pub released: bool,
+    /// Beacon's own login to the provider, while one is set up.
+    pub login: Option<LoginStatus>,
+}
+
+/// How Beacon's login to the provider's account is going.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoginStatus {
+    /// When Beacon last logged in, or tried to, in Unix seconds; 0 for never.
+    pub attempted_at: u64,
+    /// When the provider last gave a figure that is now in use; 0 for never.
+    pub fetched_at: u64,
+    /// Why the last try failed, in words; empty when it worked.
+    pub problem: String,
+    /// When Beacon will try next, in Unix seconds; 0 while it waits for the
+    /// login to be changed.
+    pub next_at: u64,
 }
 
 /// Everything the page shows, sampled at one moment.
@@ -979,6 +1020,9 @@ pub enum ClientMsg {
     ClearReading,
     /// Lift the data budget's holds until midnight.
     ReleaseBudget,
+    /// Log in to the provider and take its figure now, unless Beacon did
+    /// so a short while ago.
+    FetchReading,
 }
 
 /// `Device::today` was one number before it was split into down and up. A
@@ -1011,6 +1055,12 @@ mod tests {
         assert!(config.dhcp.enabled);
         assert_eq!(config.budget, Budget::default());
         assert!(!config.budget.enabled && config.budget.reset_day == 1);
+        // A budget from before the provider login has none.
+        let config: Config =
+            serde_json::from_str(r#"{"budget":{"enabled":true,"allowance_gb":150}}"#).unwrap();
+        assert_eq!(config.budget.allowance_gb, 150);
+        assert_eq!(config.budget.provider, ProviderLogin::default());
+        assert_eq!(config.budget.provider.kind, ProviderKind::None);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod dnslog;
 mod keys;
 mod observe;
 mod ops;
+mod provider;
 mod render;
 mod stage;
 mod system;
@@ -61,6 +62,8 @@ pub struct Shared {
     pub usage: Mutex<usage::Usage>,
     /// The provider's figure for the data budget, while one is in use.
     pub reading: Mutex<Option<budget::Figure>>,
+    /// Beacon's own login to the provider, for that figure.
+    pub login: provider::Login,
     pub dns: Mutex<dnslog::DnsLog>,
     pub line: Mutex<watch::Line>,
     /// The devices last given to the firewall as paused and slowed; `None`
@@ -320,6 +323,7 @@ async fn main() {
         registry: Mutex::new(registry),
         usage: Mutex::default(),
         reading: Mutex::new(reading),
+        login: provider::Login::default(),
         dns: Mutex::default(),
         line: Mutex::default(),
         enforced_sent: Mutex::new(None),
@@ -392,6 +396,7 @@ async fn main() {
     tokio::spawn(watch::latency_loop(shared.clone()));
     tokio::spawn(watch::lists_loop(shared.clone()));
     tokio::spawn(watch::ddns_loop(shared.clone()));
+    tokio::spawn(provider::login_loop(shared.clone()));
 
     let router = Router::new()
         .route("/ws", get(ws::upgrade))
