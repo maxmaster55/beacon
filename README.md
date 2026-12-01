@@ -139,19 +139,25 @@ used up or a day has used its share (with that warning on):
   own (2 Mb/s unless you choose another, never below 1), on top of any
   limit it has. Either the devices you chose on their pages ("Hold back
   when the allowance runs low"), or every device except those whose limit
-  is "No limit".
+  is "No limit" and access points.
 - **Cut chosen devices off**: the devices you chose lose the internet, as
   in their bedtime. Never every device.
 
 A day's hold lifts at midnight; a hold for a used-up allowance lifts when
 the period renews, or as soon as a new figure from your provider or a
-larger allowance shows data left. "Full speed until midnight" lifts every
-hold for the rest of the day. The holds are not part of the settings:
-`beacond` works them out every two seconds and puts them in the firewall
-as two sets, which any reload of the rules empties. To take every hold
-away by hand, apply any change, restart `beacond`, or run
-`nft flush set inet beacon paused; nft flush set inet beacon slowed; nft flush set bridge beacon_meter slowed`
-(until the next two seconds, unless the budget is off or set to only warn).
+larger allowance shows data left. To lift the holds yourself, press "Full
+speed until midnight" (they come back tomorrow if the budget is still
+low), or set "When it runs low" to "Only warn", or switch the budget off,
+and apply. Applying anything else, or restarting `beacond`, does not lift
+them: they are worked out again every two seconds and put back in the
+firewall within one.
+
+The holds live in the firewall as three sets. Emptying them by hand, with
+`nft flush set inet beacon paused`, `nft flush set inet beacon slowed`
+and `nft flush set bridge beacon_meter slowed`, lifts them, bedtimes
+included, until a device's hold or bedtime begins or ends, when Beacon
+writes the sets again; any apply or restart of `beacond` writes them
+again as well.
 
 What Beacon counts, in its own firewall rules:
 
@@ -194,12 +200,18 @@ than an hour ago) is tried again until the clock agrees.
 
 Each device can have a limit of its own, down and up, on its page; Fair
 sharing sets one for every device without its own; and a device set to
-"No limit" has neither, and is never slowed by the data budget. Limits go
+"No limit" has neither, and is never slowed by the data budget. An access
+point, by its type on its page, has no house default and is not slowed as
+one of "every device": the devices behind it reach the router as one, and
+would share one limit. A limit of its own, or holding it back, still
+applies to it. Limits go
 by the device's hardware address, so a device keeps its limit when its
 address changes. A limit on a device without a reserved address used to
 do nothing; it now holds.
 
-Limits are policers in the firewall: what goes over is dropped. Uploads
+Limits are policers in the firewall: what goes over is dropped. A device
+that has been quiet may go over by about a second's worth, and measured
+over a few seconds it reads about a third over its limit. Uploads
 are held at the router before they leave. Downloads are held as the
 router hands them to the device, after they have crossed the provider's
 line, so a limit saves data only because senders slow down when their
@@ -208,8 +220,9 @@ kernel refuses it, the alert says downloads are neither counted nor
 limited, and only uploads are held.
 
 Limits and holds apply only to what a home device exchanges with the
-internet. The router itself (this page, SSH, DNS, DHCP, the VPN) and
-traffic between devices at home always go at full speed. With the modem on
+internet. The router itself (this page, SSH, DNS, DHCP, over IPv4 or
+IPv6), what VPN devices and the router's containers send, and traffic
+between devices at home always go at full speed. With the modem on
 the home subnet, nothing Beacon does to the modem's own hardware address
 can hold the home network's downloads, which reach it from the modem.
 
