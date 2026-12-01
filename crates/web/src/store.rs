@@ -25,6 +25,10 @@ use crate::{net, session};
 const KEPT_EVENTS: usize = 60;
 /// How long a finished job stays before it leaves on its own.
 const JOB_LINGER: Duration = Duration::from_secs(6);
+/// The protocol version this page last reloaded itself for, in session
+/// storage, so that a page and server that still differ after a reload do
+/// not reload for ever.
+const RELOADED_KEY: &str = "beacon-reloaded-for";
 /// Ask for fresh history this often while the overview is open, and sooner
 /// while there is not yet enough to draw.
 const HISTORY_EVERY_MS: f64 = 30_000.0;
@@ -166,13 +170,16 @@ impl Store {
     pub fn on_message(self, msg: ServerMsg) {
         match msg {
             ServerMsg::Hello {
+                version,
                 demo,
                 events,
                 jobs,
                 notify_url,
                 tools,
-                ..
             } => {
+                if reload_for(version) {
+                    return;
+                }
                 self.demo.set(demo);
                 self.tools.set(tools);
                 self.notify_url.set(notify_url);
@@ -410,4 +417,30 @@ impl Store {
         let delay = 1000u64 << retries.min(3);
         set_timeout(move || session::boot(self), Duration::from_millis(delay));
     }
+}
+
+/// Reloads the page when the server speaks another version of the protocol,
+/// once per version: the page it then gets is the one that goes with it.
+/// True when the page is going away. If a reload did not help, the page
+/// stays and says so.
+fn reload_for(version: u32) -> bool {
+    let storage = window().session_storage().ok().flatten();
+    if version == beacon_proto::net::VERSION {
+        if let Some(storage) = storage {
+            let _ = storage.remove_item(RELOADED_KEY);
+        }
+        return false;
+    }
+    let tried = storage
+        .as_ref()
+        .and_then(|storage| storage.get_item(RELOADED_KEY).ok().flatten())
+        .is_some_and(|tried| tried == version.to_string());
+    if tried || storage.is_none() {
+        store().say("This page and the router's Beacon are different versions. Reload once both are updated.");
+        return false;
+    }
+    if let Some(storage) = storage {
+        let _ = storage.set_item(RELOADED_KEY, &version.to_string());
+    }
+    window().location().reload().is_ok()
 }
