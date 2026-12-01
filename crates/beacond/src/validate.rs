@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use beacon_proto::net::{Band, Budget, Config, DeviceRule, Proto, WanMode, Zone};
+use beacon_proto::net::{Band, Budget, BudgetAction, Config, DeviceRule, Proto, WanMode, Zone};
 
 /// An IPv4 network: address and prefix length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +185,9 @@ pub fn url_ok(text: &str) -> bool {
 pub const CHANNELS_2G: [u16; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 /// The 5 GHz channels that need no radar detection.
 pub const CHANNELS_5G: [u16; 8] = [36, 40, 44, 48, 149, 153, 157, 161];
+
+/// The fastest a speed limit may be, in Mb/s: beyond it, it is no limit.
+const MAX_MBIT: u32 = 10_000;
 
 /// Checks `config` and returns it tidied (trimmed, hardware addresses in
 /// lower case, empty device rules dropped), or the first problem found.
@@ -549,6 +552,18 @@ pub fn check(mut config: Config) -> Result<Config, String> {
     if !(1..=31).contains(&budget.reset_day) {
         return Err("Data budget: the renewal day is a day of the month, 1 to 31.".into());
     }
+    if !(1..=MAX_MBIT).contains(&budget.slow_mbit) {
+        return Err("Data budget: slow devices to between 1 and 10,000 Mb/s.".into());
+    }
+    if budget.action == BudgetAction::Block && budget.everyone {
+        return Err(
+            "Data budget: blocking is only for the devices you choose, never for every device."
+                .into(),
+        );
+    }
+    if config.qos.default_limit_mbit > MAX_MBIT {
+        return Err("A speed limit above 10,000 Mb/s is no limit.".into());
+    }
     if !(1..=100).contains(&budget.warn_percent) {
         return Err("Data budget: warn at a share from 1 to 100%.".into());
     }
@@ -585,14 +600,35 @@ pub fn check(mut config: Config) -> Result<Config, String> {
             }
             rule.fixed_ip = ip.to_string();
         }
+        // A rule written by hand, for a limit say, may leave the bedtime
+        // out: it gets the usual times.
+        let usual = DeviceRule::new(&rule.mac);
+        if rule.bed_from.is_empty() {
+            rule.bed_from = usual.bed_from;
+        }
+        if rule.bed_to.is_empty() {
+            rule.bed_to = usual.bed_to;
+        }
         if !clock_ok(&rule.bed_from) || !clock_ok(&rule.bed_to) {
             return Err("Bedtime needs times like 23:00.".into());
         }
         if rule.bedtime && rule.bed_from == rule.bed_to {
             return Err("Bedtime starts and ends at the same minute.".into());
         }
-        if rule.limit_mbit > 10_000 {
+        if rule.limit_mbit > MAX_MBIT || rule.limit_up_mbit > MAX_MBIT {
             return Err("A speed limit above 10,000 Mb/s is no limit.".into());
+        }
+        if rule.limit_up_mbit > 0 && rule.limit_mbit == 0 {
+            return Err(format!(
+                "{}: an upload limit needs a download limit too.",
+                rule.mac
+            ));
+        }
+        if rule.unlimited && rule.limit_mbit > 0 {
+            return Err(format!(
+                "{}: a device cannot have a limit and no limit.",
+                rule.mac
+            ));
         }
         if !seen.insert(rule.mac.clone()) {
             return Err(format!("{} has two sets of rules.", rule.mac));
@@ -851,6 +887,18 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
     d.switch("Fair sharing", a.enabled, b.enabled);
     d.value("Line download speed in Mb/s", &a.down_mbit, &b.down_mbit);
     d.value("Line upload speed in Mb/s", &a.up_mbit, &b.up_mbit);
+    let limit = |mbit: u32| {
+        if mbit == 0 {
+            String::new()
+        } else {
+            format!("{mbit} Mb/s")
+        }
+    };
+    d.text(
+        "Speed limit for devices without their own",
+        &limit(a.default_limit_mbit),
+        &limit(b.default_limit_mbit),
+    );
 
     let (a, b) = (&old.ddns, &new.ddns);
     d.switch("Name on the internet", a.enabled, b.enabled);
@@ -870,6 +918,37 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
         "Warning when a day uses more than its share",
         a.pace,
         b.pace,
+    );
+    if a.action != b.action {
+        let word = |action: BudgetAction| match action {
+            BudgetAction::Alert => "only warn",
+            BudgetAction::Slow => "slow devices down",
+            BudgetAction::Block => "cut chosen devices off",
+        };
+        d.0.push(format!(
+            "When the data budget runs low: {} to {}",
+            word(a.action),
+            word(b.action)
+        ));
+    }
+    if a.everyone != b.everyone {
+        let word = |everyone| {
+            if everyone {
+                "every device"
+            } else {
+                "chosen devices"
+            }
+        };
+        d.0.push(format!(
+            "Held back when the data budget runs low: {} to {}",
+            word(a.everyone),
+            word(b.everyone)
+        ));
+    }
+    d.value(
+        "Speed when the data budget runs low, Mb/s",
+        &a.slow_mbit,
+        &b.slow_mbit,
     );
 
     d.list(
@@ -917,17 +996,31 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
             }
         };
         d.text(&format!("{who}: bedtime"), &bed(before), &bed(after));
-        let limit = |r: &DeviceRule| {
-            if r.limit_mbit == 0 {
-                String::new()
+        let limit = |r: &DeviceRule| match r.own_limit() {
+            None if r.unlimited => "none".to_owned(),
+            None => String::new(),
+            Some((down, up)) if down == up => format!("{down} Mb/s"),
+            Some((down, up)) => format!("{down} Mb/s down, {up} Mb/s up"),
+        };
+        let shown = |r: &DeviceRule| {
+            let text = limit(r);
+            if text.is_empty() {
+                "the house default".to_owned()
             } else {
-                format!("{} Mb/s", r.limit_mbit)
+                text
             }
         };
-        d.text(
-            &format!("{who}: speed limit"),
-            &limit(before),
-            &limit(after),
+        if limit(before) != limit(after) {
+            d.0.push(format!(
+                "{who}: speed limit: {} to {}",
+                shown(before),
+                shown(after)
+            ));
+        }
+        d.switch(
+            &format!("{who}: held back when the data budget runs low"),
+            before.hold,
+            after.hold,
         );
     }
     d.0
@@ -1059,6 +1152,72 @@ mod tests {
     }
 
     #[test]
+    fn limits_and_budget_actions_stay_within_bounds() {
+        let ok = |change: fn(&mut Config)| {
+            let mut config = sample();
+            change(&mut config);
+            check(config)
+        };
+        ok(|c| c.qos.default_limit_mbit = 10_000).unwrap();
+        assert!(ok(|c| c.qos.default_limit_mbit = 10_001).is_err());
+        ok(|c| {
+            let rule = c.rule_mut("aa:bb:cc:00:11:22");
+            rule.limit_mbit = 8;
+            rule.limit_up_mbit = 2;
+        })
+        .unwrap();
+        assert!(ok(|c| c.rule_mut("aa:bb:cc:00:11:22").limit_up_mbit = 2)
+            .unwrap_err()
+            .contains("download limit too"));
+        assert!(ok(|c| {
+            let rule = c.rule_mut("aa:bb:cc:00:11:22");
+            rule.limit_mbit = 8;
+            rule.unlimited = true;
+        })
+        .unwrap_err()
+        .contains("no limit"));
+        // A rule that only says "unlimited" or "hold back" is kept.
+        let kept = ok(|c| c.rule_mut("aa:bb:cc:00:11:22").unlimited = true).unwrap();
+        assert_eq!(kept.devices.len(), 1);
+        let kept = ok(|c| c.rule_mut("aa:bb:cc:00:11:22").hold = true).unwrap();
+        assert_eq!(kept.devices.len(), 1);
+        // Slowing has a floor of 1 Mb/s.
+        assert!(ok(|c| c.budget.slow_mbit = 0).unwrap_err().contains("slow"));
+        ok(|c| c.budget.slow_mbit = 1).unwrap();
+        // Blocking is never for everyone; slowing may be.
+        ok(|c| {
+            c.budget.action = BudgetAction::Slow;
+            c.budget.everyone = true;
+        })
+        .unwrap();
+        assert!(ok(|c| {
+            c.budget.action = BudgetAction::Block;
+            c.budget.everyone = true;
+        })
+        .unwrap_err()
+        .contains("never for every device"));
+    }
+
+    #[test]
+    fn a_device_rule_may_leave_its_bedtime_out() {
+        let config: Config = serde_json::from_str(
+            r#"{"wan":{"iface":"enp1s0"},"lan":{"ifaces":["enp2s0"]},"devices":[{"mac":"AA:BB:CC:00:11:22","hold":true}]}"#,
+        )
+        .unwrap();
+        let config = check(config).unwrap();
+        let rule = &config.devices[0];
+        assert!(rule.hold && !rule.bedtime);
+        assert_eq!(
+            (rule.bed_from.as_str(), rule.bed_to.as_str()),
+            ("23:00", "07:00")
+        );
+        // Times that are given must still be times.
+        let mut config = config;
+        config.devices[0].bed_from = "late".into();
+        assert!(check(config).unwrap_err().contains("23:00"));
+    }
+
+    #[test]
     fn device_rules_are_tidied() {
         let mut config = sample();
         config.rule_mut("AA-BB-CC-00-11-22").blocked = true;
@@ -1118,6 +1277,14 @@ mod tests {
         new.budget.reset_day = 17;
         new.budget.warn_percent = 90;
         new.budget.pace = false;
+        new.budget.action = BudgetAction::Slow;
+        new.budget.everyone = true;
+        new.budget.slow_mbit = 4;
+        new.qos.default_limit_mbit = 20;
+        let rule = new.rule_mut("aa:bb:cc:00:11:22");
+        rule.limit_mbit = 8;
+        rule.limit_up_mbit = 2;
+        rule.hold = true;
         let lines = changes(&old, &new, &|_| "Door camera".to_owned());
         assert_eq!(
             lines,
@@ -1125,12 +1292,18 @@ mod tests {
                 "Packet size: 1500 to 1492",
                 "Wi-Fi password changed",
                 "Port forward added: Jellyfin",
+                "Speed limit for devices without their own: none to 20 Mb/s",
                 "Data budget switched on",
                 "Data allowance in GB: 0 to 150",
                 "Day the data allowance renews: 1 to 17",
                 "Data budget warning at percent: 80 to 90",
                 "Warning when a day uses more than its share switched off",
+                "When the data budget runs low: only warn to slow devices down",
+                "Held back when the data budget runs low: chosen devices to every device",
+                "Speed when the data budget runs low, Mb/s: 2 to 4",
                 "Door camera: internet blocked",
+                "Door camera: speed limit: the house default to 8 Mb/s down, 2 Mb/s up",
+                "Door camera: held back when the data budget runs low switched on",
             ]
         );
         // The secret itself is never in the text.

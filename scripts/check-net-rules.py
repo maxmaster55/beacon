@@ -23,6 +23,9 @@ DNSMASQ = os.environ.get("DNSMASQ") or shutil.which("dnsmasq")
 
 CAMERA_MAC = "02:00:00:00:00:80"
 PC_MAC = "02:00:00:00:00:10"
+LAPTOP_MAC = "02:00:00:00:00:30"
+NAS_MAC = "02:00:00:00:00:40"
+GUEST_MAC = "02:00:00:00:00:70"
 KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 SETTINGS = {
@@ -40,10 +43,16 @@ SETTINGS = {
             "peers": [{"id": 3, "name": "Phone", "public_key": KEY, "address": "10.8.0.2", "enabled": True}]},
     "wifi": {"enabled": True, "iface": "wlan0", "password": "correct horse", "country": "DE",
              "guest": {"enabled": True, "password": "guests only"}},
+    # Each device without its own limit: 4 Mb/s, 500 kB/s. The data
+    # budget's slowing: 2 Mb/s, 250 kB/s.
+    "qos": {"default_limit_mbit": 4},
+    "budget": {"slow_mbit": 2},
     "devices": [
         {"mac": CAMERA_MAC, "blocked": True, "bed_from": "23:00", "bed_to": "07:00"},
-        {"mac": PC_MAC, "fixed_ip": "192.168.1.10", "limit_mbit": 50,
+        # 8 Mb/s down (1000 kB/s), 2 up (250 kB/s).
+        {"mac": PC_MAC, "fixed_ip": "192.168.1.10", "limit_mbit": 8, "limit_up_mbit": 2,
          "bed_from": "23:00", "bed_to": "07:00"},
+        {"mac": NAS_MAC, "unlimited": True, "bed_from": "23:00", "bed_to": "07:00"},
     ],
 }
 
@@ -100,20 +109,105 @@ print(s.recv(100).decode())
 """
 
 
+# Sends ("g") or takes ("p") data as fast as it can, so speeds can be
+# measured where the data arrives.
+FLOW = """
+import socket,sys,threading,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(16)
+print("ready", flush=True)
+def serve(c):
+    try:
+        if c.recv(1) == b"g":
+            block = b"x" * 65536
+            while True: c.sendall(block)
+        n, start = 0, time.time()
+        while True:
+            got = c.recv(65536)
+            if not got: break
+            n += len(got)
+        c.sendall(str(n / (time.time() - start) / 1000).encode())
+    except OSError: pass
+    finally: c.close()
+while True:
+    c, _ = s.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+"""
+MEASURE = """
+import socket,time
+s=socket.create_connection(("{host}", {port}), timeout=3, source_address=("{src}", 0))
+s.settimeout(1); start=time.time(); n=0
+if "{way}" == "down":
+    s.sendall(b"g")
+    while time.time()-start < {secs}:
+        try: n += len(s.recv(65536))
+        except socket.timeout: pass
+    print(n / {secs} / 1000)
+else:
+    s.sendall(b"p"); block = b"x" * 16384
+    while time.time()-start < {secs}:
+        try: s.send(block)
+        except socket.timeout: pass
+    s.shutdown(socket.SHUT_WR); s.settimeout(60)
+    print(s.recv(100).decode())
+"""
+
+
+class Router:
+    """The router's own network, where this script runs, for `speed`."""
+
+    def py(self, code, timeout=6):
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout)
+
+
+def speed(ns, way, host, port, secs=4, src=""):
+    """kB/s from `ns` (from address `src`, if given) to or from a FLOW
+    server, measured where the data arrives; 0 if it fails."""
+    done = ns.py(MEASURE.format(way=way, host=host, port=port, secs=secs, src=src), timeout=secs + 70)
+    try:
+        return float(done.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def near(measured, kbytes):
+    """Policing lets bursts through and TCP backs off below the rate: within 0.4x to 1.6x."""
+    return 0.4 * kbytes <= measured <= 1.6 * kbytes
+
+
+def hold(work, paused=(), slowed=()):
+    """Fills the sets the way beacond does: the main table, then the meter."""
+    def fill(family, table, name, macs):
+        text = f"flush set {family} {table} {name}\n"
+        return text + (f"add element {family} {table} {name} {{ {', '.join(macs)} }}\n" if macs else "")
+    for name, text in [("enforced.nft", fill("inet", "beacon", "paused", paused) + fill("inet", "beacon", "slowed", slowed)),
+                       ("enforced-meter.nft", fill("bridge", "beacon_meter", "slowed", slowed))]:
+        path = os.path.join(work, name)
+        open(path, "w").write(text)
+        # As in beacond: one that fails, for a table not loaded yet, is harmless.
+        sh(NFT, "-f", path, check_=False)
+
+
 def connect(ns, host, port):
     """What the server says the caller's address was, or None."""
     done = ns.py(CONNECT.format(host=host, port=port))
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def query(name):
+    """A DNS question for `name`'s address."""
+    packet = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+    packet += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+    return packet + struct.pack(">HH", 1, 1)
+
+
+DNS_QUERY = query("router.lan")
+
+
 def dns(server, name):
     """Asks `server` for `name`'s address. Returns it, or a reply-code word."""
-    query = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
-    query += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
-    query += struct.pack(">HH", 1, 1)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(3)
-    s.sendto(query, (server, 53))
+    s.sendto(query(name), (server, 53))
     try:
         reply = s.recv(512)
     except socket.timeout:
@@ -137,7 +231,7 @@ def main():
     open(os.path.join(run, "blocklist.conf"), "w").close()
 
     # The network: provider -- enp1s0 [router] br-lan -- pc, camera.
-    provider, pc, camera = Ns(), Ns(), Ns()
+    provider, pc, camera, laptop, nas, guest = Ns(), Ns(), Ns(), Ns(), Ns(), Ns()
     sh("ip", "link", "add", "enp1s0", "type", "veth", "peer", "name", "w0")
     sh("ip", "link", "set", "w0", "netns", provider.pid)
     sh("ip", "addr", "add", "203.0.113.7/24", "dev", "enp1s0")
@@ -147,7 +241,8 @@ def main():
     sh("ip", "addr", "add", "192.168.9.1/24", "dev", "br-guest")
     sh("ip", "link", "add", "wg0", "type", "dummy")
     sh("ip", "addr", "add", "10.8.0.1/24", "dev", "wg0")
-    for name, ns, ip, mac in [("p", pc, "192.168.1.10", PC_MAC), ("c", camera, "192.168.1.80", CAMERA_MAC)]:
+    for name, ns, ip, mac in [("p", pc, "192.168.1.10", PC_MAC), ("c", camera, "192.168.1.80", CAMERA_MAC),
+                              ("l", laptop, "192.168.1.30", LAPTOP_MAC), ("n", nas, "192.168.1.40", NAS_MAC)]:
         sh("ip", "link", "add", f"{name}0", "type", "veth", "peer", "name", f"{name}1")
         sh("ip", "link", "set", f"{name}1", "netns", ns.pid)
         sh("ip", "link", "set", f"{name}0", "master", "br-lan", "up")
@@ -161,12 +256,27 @@ def main():
                 # the firewall it could reach in.
                 ["ip", "route", "add", "192.168.1.0/24", "via", "203.0.113.7"]]:
         provider.run(*cmd)
+    sh("ip", "link", "add", "g0", "type", "veth", "peer", "name", "g1")
+    sh("ip", "link", "set", "g1", "netns", guest.pid)
+    sh("ip", "link", "set", "g0", "master", "br-guest", "up")
+    for cmd in [["ip", "link", "set", "g1", "address", GUEST_MAC], ["ip", "link", "set", "lo", "up"],
+                ["ip", "addr", "add", "192.168.9.70/24", "dev", "g1"], ["ip", "link", "set", "g1", "up"],
+                ["ip", "route", "add", "default", "via", "192.168.9.1"]]:
+        guest.run(*cmd)
+    # The router's own IPv6 address at home, and one for a device.
+    sh("ip", "-6", "addr", "add", "fd00:1::1/64", "dev", "br-lan", "nodad")
+    laptop.run("ip", "-6", "addr", "add", "fd00:1::30/64", "dev", "l1", "nodad")
     for dev in ["lo", "enp1s0", "br-lan", "br-guest", "wg0"]:
         sh("ip", "link", "set", dev, "up")
     open("/proc/sys/net/ipv4/ip_forward", "w").write("1")
 
     servers = [provider.spawn(sys.executable, "-c", SERVER, "9000"), provider.spawn(sys.executable, "-c", SERVER, "23"),
-               pc.spawn(sys.executable, "-c", SERVER, "9000"), pc.spawn(sys.executable, "-c", SERVER, "22")]
+               pc.spawn(sys.executable, "-c", SERVER, "9000"), pc.spawn(sys.executable, "-c", SERVER, "22"),
+               provider.spawn(sys.executable, "-c", FLOW, "9100"), pc.spawn(sys.executable, "-c", FLOW, "9100"),
+               subprocess.Popen([sys.executable, "-c", FLOW, "9101"], stdout=subprocess.PIPE, text=True),
+               subprocess.Popen([sys.executable, "-c", FLOW.replace("socket.socket()", "socket.socket(socket.AF_INET6)")
+                                 .replace('"0.0.0.0"', '"::"'), "9102"], stdout=subprocess.PIPE, text=True),
+               laptop.spawn(sys.executable, "-c", FLOW, "9100")]
     for server in servers:
         server.stdout.readline()
 
@@ -196,12 +306,9 @@ def main():
     check("the person's own rule is enforced", connect(pc, "203.0.113.1", 23) is None)
 
     # Bedtime: the set Beacon fills by the clock.
-    asleep = os.path.join(work, "asleep.nft")
-    open(asleep, "w").write(f"flush set inet beacon asleep\nadd element inet beacon asleep {{ {PC_MAC} }}\n")
-    sh(NFT, "-f", asleep)
+    hold(work, paused=[PC_MAC])
     check("a device in its bedtime is cut off", connect(pc, "203.0.113.1", 9000) is None)
-    open(asleep, "w").write("flush set inet beacon asleep\n")
-    sh(NFT, "-f", asleep)
+    hold(work)
     check("and is back when it ends", connect(pc, "203.0.113.1", 9000) == "203.0.113.7")
 
     # The counters Beacon reads, parsed the way beacond parses them. Uploads
@@ -233,6 +340,50 @@ def main():
           line["line_down"]["bytes"] > 0 and line["line_up"]["bytes"] > 0, str(line))
     check("what the firewall drops is counted", line["wan_dropped"]["packets"] > 0, str(line))
 
+    # Speed limits, measured where the data arrives. The meter is loaded,
+    # so downloads are held too.
+    for way, kbytes in [("down", 1000), ("up", 250)]:
+        got = speed(pc, way, "203.0.113.1", 9100)
+        check(f"a device's own limit holds it {way} ({got:.0f} kB/s, limit {kbytes})", near(got, kbytes))
+    for way in ["down", "up"]:
+        got = speed(laptop, way, "203.0.113.1", 9100)
+        check(f"a device without its own limit is held to the house default {way} ({got:.0f} kB/s)", near(got, 500))
+    laptop.run("ip", "-4", "addr", "flush", "dev", "l1")
+    laptop.run("ip", "addr", "add", "192.168.1.31/24", "dev", "l1")
+    laptop.run("ip", "route", "add", "default", "via", "192.168.1.1")
+    got = speed(laptop, "down", "203.0.113.1", 9100)
+    check(f"a device that changes its address keeps its limit ({got:.0f} kB/s)", near(got, 500))
+    got = speed(nas, "down", "203.0.113.1", 9100)
+    check(f"a device marked unlimited is not held to the default ({got:.0f} kB/s)", got > 3 * 1.6 * 500)
+    got = speed(guest, "down", "203.0.113.1", 9100)
+    check(f"a guest is held to the house default ({got:.0f} kB/s)", near(got, 500))
+    # Only what is forwarded from the internet is limited. What comes from
+    # the router itself, whatever its address (its internet address, its
+    # IPv6 one, the VPN's), is not.
+    for name, measured in [
+            ("from the router's internet address", lambda: speed(laptop, "down", "203.0.113.7", 9101)),
+            ("from the router's own IPv6 address", lambda: speed(laptop, "down", "fd00:1::1", 9102)),
+            ("sent by the router from the VPN's address", lambda: speed(Router(), "up", "192.168.1.31", 9100, src="10.8.0.1"))]:
+        got = measured()
+        check(f"traffic {name} to a limited device is not limited ({got:.0f} kB/s)", got > 10 * 1000)
+    hold(work, slowed=[LAPTOP_MAC, NAS_MAC])
+    got = speed(laptop, "down", "203.0.113.1", 9100)
+    check(f"the data budget's slowing holds a device under its limit ({got:.0f} kB/s)", near(got, 250))
+    got = speed(laptop, "up", "203.0.113.1", 9100)
+    check(f"both ways ({got:.0f} kB/s)", near(got, 250))
+    # The slowing is from the set: an unlimited device is never put in it,
+    # but if it were, it would be slowed too.
+    got = speed(nas, "down", "203.0.113.1", 9100)
+    check(f"slowing is by the set, whatever the device's own setting ({got:.0f} kB/s)", near(got, 250))
+    # Limited, slowed and paused at once: home and the router are untouched.
+    hold(work, paused=[PC_MAC, LAPTOP_MAC], slowed=[PC_MAC, LAPTOP_MAC])
+    check("a paused device cannot reach the internet", connect(laptop, "203.0.113.1", 9000) is None)
+    for name, host, port in [("the router", "192.168.1.1", 9101), ("another device at home", "192.168.1.10", 9100)]:
+        got = speed(laptop, "down", host, port, secs=2)
+        check(f"a limited, slowed and paused device still reaches {name} at full speed ({got:.0f} kB/s)", got > 10 * 1000)
+    got = speed(pc, "down", "192.168.1.1", 9101, secs=2)
+    check(f"and the router reaches it at full speed ({got:.0f} kB/s)", got > 10 * 1000)
+
     # Docker's forwarding policy.
     sh(NFT, "add", "table", "ip", "filter")
     sh(NFT, "add", "chain", "ip", "filter", "DOCKER-USER")
@@ -257,6 +408,9 @@ def main():
         check("a local name resolves", dns("192.168.1.1", "nas.lan") == "192.168.1.10")
         answer = dns("192.168.1.1", "ads.example")
         check("a blocked name goes nowhere", answer == "0.0.0.0", answer)
+        asked = laptop.py(f"import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3); "
+                          f"s.sendto(bytes.fromhex('{DNS_QUERY.hex()}'), ('192.168.1.1', 53)); print(len(s.recv(512)))")
+        check("a limited, slowed and paused device still gets DNS from the router", asked.stdout.strip().isdigit(), asked.stderr[-200:])
         time.sleep(0.3)
         log = open(os.path.join(run, "dns.log")).read()
         check("lookups are logged in the form Beacon reads",
@@ -265,7 +419,7 @@ def main():
 
     for server in servers:
         server.kill()
-    for ns in (provider, pc, camera):
+    for ns in (provider, pc, camera, laptop, nas, guest):
         ns.proc.kill()
     shutil.rmtree(work, ignore_errors=True)
     failed = results.count(False)

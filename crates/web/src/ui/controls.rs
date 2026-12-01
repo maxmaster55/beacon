@@ -77,11 +77,12 @@ pub fn word<T: Serialize>(value: &T) -> String {
     }
 }
 
-/// The value a word stands for: the inverse of [`word`].
+/// The value a word stands for: the inverse of [`word`]. A word that is not
+/// a string to serde, such as a number or `true`, is read as JSON.
 pub fn from_word<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_value(Value::from(text))
         .ok()
-        .or_else(|| serde_json::from_value(Value::from(text.parse::<u64>().ok()?)).ok())
+        .or_else(|| serde_json::from_str(text).ok())
 }
 
 /// The value of the input or select an event came from.

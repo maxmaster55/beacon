@@ -60,11 +60,12 @@ pub struct Shared {
     /// What the line and each device used. Taken after `registry` when both are needed.
     pub usage: Mutex<usage::Usage>,
     /// The provider's figure for the data budget, while one is in use.
-    pub reading: Mutex<Option<budget::Held>>,
+    pub reading: Mutex<Option<budget::Figure>>,
     pub dns: Mutex<dnslog::DnsLog>,
     pub line: Mutex<watch::Line>,
-    /// The bedtime set last given to the firewall; `None` forces a resend.
-    pub asleep_sent: Mutex<Option<Vec<String>>>,
+    /// The devices last given to the firewall as paused and slowed; `None`
+    /// forces a resend, which every reload of the rules needs.
+    pub enforced_sent: Mutex<Option<render::Enforced>>,
     pub lists_changed: tokio::sync::Notify,
     /// Generated files, leases and the DNS log.
     pub run: PathBuf,
@@ -321,7 +322,7 @@ async fn main() {
         reading: Mutex::new(reading),
         dns: Mutex::default(),
         line: Mutex::default(),
-        asleep_sent: Mutex::new(None),
+        enforced_sent: Mutex::new(None),
         lists_changed: tokio::sync::Notify::new(),
         run,
         config_file: config_path,

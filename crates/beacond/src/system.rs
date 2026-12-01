@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 use crate::demo::Demo;
 use crate::observe::{self, Host, Observed};
-use crate::render::{self, Rendered, METER_TABLE, TABLE};
+use crate::render::{self, Enforced, Rendered, METER_TABLE, TABLE};
 
 /// Where systemd-networkd reads units that last until the next boot. Using
 /// it means removing Beacon and rebooting gives the machine back untouched.
@@ -58,11 +58,17 @@ impl System {
         }
     }
 
-    /// Replaces the set of devices that are in their bedtime.
-    pub async fn set_asleep(&self, macs: &[String]) {
+    /// Replaces the devices held back for now: paused and slowed. True when
+    /// the main table took them: the pauses and upload limits. The meter's
+    /// half, download slowing, may still have failed; the meter alert says
+    /// when the meter is missing.
+    pub async fn set_enforced(&self, enforced: &Enforced) -> bool {
         match self {
-            System::Real(real) => real.set_asleep(macs).await,
-            System::Demo(demo) => demo.set_asleep(macs),
+            System::Real(real) => real.set_enforced(enforced).await,
+            System::Demo(demo) => {
+                demo.set_enforced(enforced);
+                true
+            }
         }
     }
 
@@ -522,8 +528,9 @@ impl Real {
         output("nft", &["-c", "-f", &rules]).await?;
         output("nft", &["-f", &rules]).await?;
         log.push(format!("nft -f {rules}"));
-        // Counting must never take the firewall down: a meter the kernel
-        // refuses is logged, and the count says it is missing.
+        // Counting and download limits must never take the firewall down:
+        // a meter the kernel refuses is logged, and the meter alert says
+        // downloads are neither counted nor limited.
         let meter = self.run.join("meter.nft");
         let loaded = match write(&meter, &rendered.meter, false) {
             Ok(()) => output("nft", &["-f", &meter.to_string_lossy()]).await,
@@ -714,22 +721,24 @@ impl Real {
         Ok(())
     }
 
-    async fn set_asleep(&self, macs: &[String]) {
+    async fn set_enforced(&self, enforced: &Enforced) -> bool {
         if !self.root {
-            return;
+            // Nothing can be held back; there is nothing to try again.
+            return true;
         }
-        let mut script = format!("flush set inet {TABLE} asleep\n");
-        if !macs.is_empty() {
-            script.push_str(&format!(
-                "add element inet {TABLE} asleep {{ {} }}\n",
-                macs.join(", ")
-            ));
+        let (main, meter) = render::enforced(enforced);
+        let mut loaded = [false; 2];
+        for (done, (name, script)) in loaded
+            .iter_mut()
+            .zip([("enforced.nft", main), ("enforced-meter.nft", meter)])
+        {
+            let file = self.run.join(name);
+            *done = write(&file, &script, false).is_ok()
+                && output("nft", &["-f", &file.to_string_lossy()])
+                    .await
+                    .is_ok();
         }
-        let file = self.run.join("asleep.nft");
-        if write(&file, &script, false).is_ok() {
-            // Fails harmlessly while the table does not exist.
-            let _ = output("nft", &["-f", &file.to_string_lossy()]).await;
-        }
+        loaded[0]
     }
 
     async fn supervise(&self) -> Vec<&'static str> {

@@ -9,17 +9,24 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use beacon_proto::net::{
-    Action, Band, Config, Proto, Rule, WanMode, WifiSecurity, Zone, GUEST_BRIDGE, LAN_BRIDGE,
-    VPN_IFACE,
+    Action, Band, Config, DeviceRole, Held, Proto, Rule, WanMode, WifiSecurity, Zone, GUEST_BRIDGE,
+    LAN_BRIDGE, VPN_IFACE,
 };
 
 use crate::validate::{guest_net, lan_net, protos, Net};
 
 pub const TABLE: &str = "beacon";
-/// The bridge table that counts each device's downloads. It is loaded on
-/// its own, after the main table, so that a kernel refusing it costs the
-/// count and never the firewall.
+/// The bridge table that counts each device's downloads and holds them to
+/// its limits. It is loaded on its own, after the main table, so that a
+/// kernel refusing it costs the count and the download limits, and never
+/// the firewall.
 pub const METER_TABLE: &str = "beacon_meter";
+/// The bit of a packet's mark that says it was forwarded from the internet,
+/// so the meter limits that and nothing else. It is ORed in, never set
+/// over the rest of the mark, and sits outside the bits Tailscale (mask
+/// 0xff0000) and Kubernetes (0x4000, 0x8000) use. It is set after routing,
+/// so no routing rule ever sees it.
+const FROM_INTERNET: &str = "0x01000000";
 /// The second access point's interface, for guests.
 pub const GUEST_AP: &str = "wl-guest";
 pub const PPP_IFACE: &str = "ppp0";
@@ -188,8 +195,11 @@ pub fn nftables(config: &Config) -> String {
         writeln!(out, "\t\telements = {{ {} }}", blocked.join(", ")).unwrap();
     }
     out.push_str("\t}\n\n");
-    out.push_str("\t# Devices in their bedtime. Beacon fills this by the clock.\n");
-    out.push_str("\tset asleep {\n\t\ttype ether_addr\n\t}\n\n");
+    // Beacon fills these as it goes: devices in their bedtime or cut off
+    // by the data budget, and devices it slows for the data budget.
+    out.push_str("\tset paused {\n\t\ttype ether_addr\n\t}\n\n");
+    out.push_str("\tset slowed {\n\t\ttype ether_addr\n\t}\n\n");
+    sets_for_limits(&mut out, Way::Up);
     // Uploads per device, by hardware address, so a device that changes its
     // address keeps its count. An element idle for a day is dropped.
     out.push_str("\tset acct_up {\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1d\n\t}\n\n");
@@ -221,6 +231,14 @@ pub fn nftables(config: &Config) -> String {
     )
     .unwrap();
     out.push_str("\t}\n\n");
+
+    // Marks what the router forwards from the internet, for the meter.
+    writeln!(
+        out,
+        "\tchain from_internet_mark {{\n\t\ttype filter hook forward priority -10; policy accept;\n\t\t{} meta mark set meta mark | {FROM_INTERNET}\n\t}}\n",
+        inward(config)
+    )
+    .unwrap();
 
     // What may reach the router itself. Only the internet side and guests
     // are restricted; other interfaces, such as Docker's, are left alone.
@@ -285,28 +303,17 @@ pub fn nftables(config: &Config) -> String {
         .unwrap();
     }
     // Device rules come first so they also cut connections already open.
-    writeln!(out, "\t\tether saddr @blocked oifname \"{wan}\" reject").unwrap();
-    writeln!(out, "\t\tether saddr @asleep oifname \"{wan}\" reject").unwrap();
-    for rule in config
-        .devices
-        .iter()
-        .filter(|rule| rule.limit_mbit > 0 && !rule.fixed_ip.is_empty())
-    {
-        // nftables counts in bytes: 1 Mb/s is 125 kB/s.
-        let rate = rule.limit_mbit * 125;
-        writeln!(
-            out,
-            "\t\tip saddr {} limit rate over {rate} kbytes/second drop",
-            rule.fixed_ip
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "\t\tip daddr {} limit rate over {rate} kbytes/second drop",
-            rule.fixed_ip
-        )
-        .unwrap();
-    }
+    // They hold only for traffic toward the internet: in a shared subnet
+    // the modem's own frames to the home network never match.
+    let outward = outward(config);
+    writeln!(out, "\t\tether saddr @blocked {outward} reject").unwrap();
+    writeln!(out, "\t\tether saddr @paused {outward} reject").unwrap();
+    writeln!(
+        out,
+        "\t\tiifname {{ {} }} {outward} jump limit_up",
+        home_bridges(config)
+    )
+    .unwrap();
     let through = config
         .firewall
         .rules
@@ -334,6 +341,13 @@ pub fn nftables(config: &Config) -> String {
     writeln!(
         out,
         "\t\tiifname \"{wan}\" counter name wan_dropped drop\n\t}}\n"
+    )
+    .unwrap();
+
+    writeln!(
+        out,
+        "\tchain limit_up {{\n{}\t}}\n",
+        limits(config, Way::Up)
     )
     .unwrap();
 
@@ -367,7 +381,8 @@ pub fn nftables(config: &Config) -> String {
     out
 }
 
-/// Counts each home device's downloads by hardware address.
+/// Counts each home device's downloads by hardware address, and holds
+/// them to its limits.
 ///
 /// The bridge output hook sees only frames the router's own IP stack sends
 /// into a home bridge, which is everything it routes there. Frames bridged
@@ -375,8 +390,9 @@ pub fn nftables(config: &Config) -> String {
 /// itself sends (DNS, DHCP, this page) comes from a home address and is
 /// left out. "From outside" means from an address outside the home and
 /// guest networks, so what VPN devices or the router's own containers send
-/// a device counts as its download too. Nothing here drops or changes a
-/// frame.
+/// a device counts as its download too. Only what was forwarded from the
+/// internet, which `inet beacon` marks, is limited; nothing else is
+/// dropped or changed.
 pub fn meter(config: &Config) -> String {
     let mut homes = vec![lan_net(config).cidr()];
     if guest_on(config) {
@@ -389,6 +405,8 @@ pub fn meter(config: &Config) -> String {
     )
     .unwrap();
     out.push_str("\tset acct_down {\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1d\n\t}\n\n");
+    out.push_str("\tset slowed {\n\t\ttype ether_addr\n\t}\n\n");
+    sets_for_limits(&mut out, Way::Down);
     out.push_str("\tchain down {\n\t\ttype filter hook output priority 0; policy accept;\n");
     writeln!(
         out,
@@ -410,9 +428,161 @@ pub fn meter(config: &Config) -> String {
     if config.wan.ipv6 && config.wan.mode != WanMode::Shared {
         out.push_str("\t\tether type ip6 ip6 saddr != fe80::/10 jump from_outside\n");
     }
-    out.push_str(
-        "\t}\n\n\tchain from_outside {\n\t\tupdate @acct_down { ether daddr counter }\n\t}\n}\n",
-    );
+    // Counted before it is limited: what is dropped here has already
+    // crossed the provider's line.
+    writeln!(
+        out,
+        "\t}}\n\n\tchain from_outside {{\n\t\tupdate @acct_down {{ ether daddr counter }}\n\t\tmeta mark & {FROM_INTERNET} == 0 return\n{}\t}}\n}}",
+        limits(config, Way::Down)
+    )
+    .unwrap();
+    out
+}
+
+/// The devices Beacon holds back for now, by hardware address: the sets
+/// it fills as it goes, which every reload of the rules empties.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Enforced {
+    /// No internet: their bedtime, or the data budget's block.
+    pub paused: Vec<String>,
+    /// Slowed for the data budget.
+    pub slowed: Vec<String>,
+}
+
+impl Enforced {
+    pub fn is_empty(&self) -> bool {
+        self.paused.is_empty() && self.slowed.is_empty()
+    }
+
+    /// How a device is held back now.
+    pub fn held(&self, mac: &str) -> Held {
+        let has = |list: &[String]| list.iter().any(|held| held == mac);
+        if has(&self.paused) {
+            Held::Paused
+        } else if has(&self.slowed) {
+            Held::Slowed
+        } else {
+            Held::None
+        }
+    }
+}
+
+/// What puts `enforced` in place: a script for the main table, and one for
+/// the meter's half of the slowing. They are separate so that a missing
+/// meter cannot keep a pause from taking hold.
+pub fn enforced(enforced: &Enforced) -> (String, String) {
+    let fill = |family: &str, table: &str, set: &str, macs: &[String]| {
+        let mut out = format!("flush set {family} {table} {set}\n");
+        if !macs.is_empty() {
+            writeln!(
+                out,
+                "add element {family} {table} {set} {{ {} }}",
+                macs.join(", ")
+            )
+            .unwrap();
+        }
+        out
+    };
+    (
+        fill("inet", TABLE, "paused", &enforced.paused)
+            + &fill("inet", TABLE, "slowed", &enforced.slowed),
+        fill("bridge", METER_TABLE, "slowed", &enforced.slowed),
+    )
+}
+
+/// A direction of a device's internet traffic, as the rules see it.
+#[derive(Clone, Copy)]
+enum Way {
+    Up,
+    Down,
+}
+
+impl Way {
+    fn word(self) -> &'static str {
+        match self {
+            Way::Up => "up",
+            Way::Down => "down",
+        }
+    }
+
+    /// Where the device's hardware address is in its frames this way.
+    fn device(self) -> &'static str {
+        match self {
+            Way::Up => "ether saddr",
+            Way::Down => "ether daddr",
+        }
+    }
+}
+
+/// A speed in Mb/s as a policer. nftables counts in bytes, so 1 Mb/s is
+/// 125 kB/s. The kernel's bucket holds a second at that speed plus the
+/// burst, a quarter second more, so a device that has been quiet can go
+/// that much over before it is held; measured over a few seconds it reads
+/// about a third over its limit.
+fn policer(mbit: u32) -> String {
+    format!(
+        "limit rate over {} kbytes/second burst {} bytes",
+        mbit * 125,
+        mbit * 31_250
+    )
+}
+
+/// Each device's own policer for the house default and for the data
+/// budget's slowing, made as its traffic first passes. An element idle for
+/// an hour is dropped.
+fn sets_for_limits(out: &mut String, way: Way) {
+    for name in ["rate", "slow"] {
+        writeln!(
+            out,
+            "\tset {name}_{} {{\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1h\n\t}}\n",
+            way.word()
+        )
+        .unwrap();
+    }
+}
+
+/// The rules that hold devices to their speed one way, each a line of a
+/// chain. A device's own limit, else the house default unless it is marked
+/// unlimited or is an access point, and, on top, the data budget's
+/// slowing: the slowest wins.
+/// Every rule names one device or a set, and only drops.
+fn limits(config: &Config, way: Way) -> String {
+    let (device, word) = (way.device(), way.word());
+    let mut out = String::new();
+    let mut exempt = Vec::new();
+    for rule in &config.devices {
+        if let Some((down, up)) = rule.own_limit() {
+            let mbit = match way {
+                Way::Up => up,
+                Way::Down => down,
+            };
+            writeln!(out, "\t\t{device} {} {} drop", rule.mac, policer(mbit)).unwrap();
+        }
+        // An access point that hides its devices behind its own address
+        // would share one default among all of them: it has none.
+        if rule.own_limit().is_some() || rule.unlimited || rule.role == DeviceRole::Ap {
+            exempt.push(rule.mac.as_str());
+        }
+    }
+    let default = config.qos.default_limit_mbit;
+    if default > 0 {
+        out.push_str("\t\t");
+        if !exempt.is_empty() {
+            write!(out, "{device} != {{ {} }} ", exempt.join(", ")).unwrap();
+        }
+        writeln!(
+            out,
+            "update @rate_{word} {{ {device} {} }} drop",
+            policer(default)
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "\t\t{device} @slowed update @slow_{word} {{ {device} {} }} drop",
+        policer(config.budget.slow_mbit)
+    )
+    .unwrap();
     out
 }
 
@@ -918,6 +1088,12 @@ mod tests {
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
+    /// One chain of a rendered table, from its name to its closing brace.
+    fn chain<'a>(text: &'a str, name: &str) -> &'a str {
+        let start = text.find(&format!("chain {name} {{")).unwrap();
+        &text[start..start + text[start..].find("\t}").unwrap()]
+    }
+
     fn router() -> Config {
         let mut config = Config::default();
         config.wan.iface = "enp1s0".into();
@@ -1017,7 +1193,9 @@ mod tests {
             text.contains("iifname \"enp1s0\" tcp dport 22 accept comment \"SSH from outside\"")
         );
         assert!(text.contains("iifname \"br-lan\" oifname \"enp1s0\" ip saddr 192.168.1.80 drop comment \"Camera stays home\""));
-        assert!(text.contains("ip saddr 192.168.1.42 limit rate over 1000 kbytes/second drop"));
+        assert!(
+            text.contains("iifname { \"br-lan\", \"br-guest\" } oifname \"enp1s0\" jump limit_up")
+        );
         assert!(text.contains("iifname \"br-guest\" reject"));
         // Pings are not answered unless asked for.
         assert!(!text.contains("icmp type echo-request accept"));
@@ -1026,6 +1204,9 @@ mod tests {
         let chain = text.find("chain forward").unwrap();
         let established = chain + text[chain..].find("ct state established").unwrap();
         assert!(rule < established);
+        // Limits come before the person's rules, so a rule that accepts
+        // cannot take a device past its limit.
+        assert!(text.find("jump limit_up").unwrap() < rule);
         // The catch-all drop is the forward chain's last rule.
         let end = chain + text[chain..].find("\t}").unwrap();
         assert!(text[chain..end]
@@ -1072,15 +1253,14 @@ mod tests {
             .iter()
             .any(|word| text.contains(word))
         };
-        assert!(!decides(&bridge));
+        assert!(!decides(chain(&bridge, "down")));
         let mut shared = router();
         shared.wan.mode = WanMode::Shared;
         for config in [router(), full(), shared] {
             let text = nftables(&config);
-            for chain in ["line_in", "line_out", "account"] {
-                let start = text.find(&format!("chain {chain} {{")).unwrap();
-                let body = &text[start..start + text[start..].find("\t}").unwrap()];
-                assert!(!decides(body), "{chain}: {body}");
+            for name in ["line_in", "line_out", "account"] {
+                let body = chain(&text, name);
+                assert!(!decides(body), "{name}: {body}");
             }
         }
 
@@ -1095,6 +1275,111 @@ mod tests {
         assert!(bridge.contains("ip saddr != { 192.168.1.0/24, 192.168.9.0/24 } jump from_outside"));
         assert!(!bridge.contains("ip6"));
         assert_eq!(all(&config, Path::new("/r")).meter, bridge);
+    }
+
+    #[test]
+    fn devices_are_held_to_their_speed_by_hardware_address() {
+        let mut config = router();
+        config.qos.default_limit_mbit = 20;
+        config.budget.slow_mbit = 2;
+        let rule = config.rule_mut("aa:bb:cc:00:11:33");
+        rule.limit_mbit = 8;
+        rule.limit_up_mbit = 4;
+        config.rule_mut("aa:bb:cc:00:11:44").unlimited = true;
+        config.rule_mut("aa:bb:cc:00:11:55").role = DeviceRole::Ap;
+        let config = crate::validate::check(config).unwrap();
+        let text = nftables(&config);
+        let up = chain(&text, "limit_up");
+        assert!(up.contains(
+            "ether saddr aa:bb:cc:00:11:33 limit rate over 500 kbytes/second burst 125000 bytes drop"
+        ));
+        // An access point has no house default: its devices would share it.
+        assert!(up.contains("ether saddr != { aa:bb:cc:00:11:33, aa:bb:cc:00:11:44, aa:bb:cc:00:11:55 } update @rate_up { ether saddr limit rate over 2500 kbytes/second burst 625000 bytes } drop"));
+        assert!(up.contains("ether saddr @slowed update @slow_up { ether saddr limit rate over 250 kbytes/second burst 62500 bytes } drop"));
+        assert!(text.contains("set rate_up {\n\t\ttype ether_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1h\n\t}"));
+        assert!(text.contains("ether saddr @paused oifname \"enp1s0\" reject"));
+        let bridge = meter(&config);
+        let down = chain(&bridge, "from_outside");
+        assert!(down.contains(
+            "ether daddr aa:bb:cc:00:11:33 limit rate over 1000 kbytes/second burst 250000 bytes drop"
+        ));
+        assert!(down.contains(
+            "ether daddr != { aa:bb:cc:00:11:33, aa:bb:cc:00:11:44, aa:bb:cc:00:11:55 } update @rate_down"
+        ));
+        assert!(down.contains("ether daddr @slowed update @slow_down"));
+        // Counted before anything is dropped, and only what was forwarded
+        // from the internet is limited: the router's own addresses, the VPN
+        // and containers are not.
+        assert!(down.find("@acct_down").unwrap() < down.find("drop").unwrap());
+        let mark = "meta mark & 0x01000000 == 0 return";
+        assert!(down.find(mark).unwrap() < down.find("drop").unwrap());
+        assert_eq!(
+            chain(&text, "from_internet_mark")
+                .lines()
+                .nth(2)
+                .unwrap()
+                .trim(),
+            "iifname \"enp1s0\" meta mark set meta mark | 0x01000000"
+        );
+        assert!(bridge.contains("set slowed {") && bridge.contains("set slow_down {"));
+        // Every rule that drops is a policer for one device or a set, and
+        // nothing rejects: limits slow, they never cut off.
+        for body in [up, down] {
+            for line in body.lines().filter(|line| line.contains("drop")) {
+                assert!(
+                    line.contains("limit rate over") && line.contains("ether "),
+                    "{line}"
+                );
+            }
+            assert!(!body.contains("reject") && !body.contains("accept"));
+        }
+        // Without a default there is no default rule, and with nobody
+        // exempt, no exemption list.
+        let mut config = router();
+        assert!(!nftables(&config).contains("@rate_up {"));
+        config.qos.default_limit_mbit = 20;
+        assert!(chain(&nftables(&config), "limit_up").contains("\t\tupdate @rate_up { ether saddr"));
+
+        // In a shared subnet, only what heads for the internet is held: the
+        // modem's frames to the home network never match.
+        let mut config = router();
+        config.wan.mode = WanMode::Shared;
+        config.wan.ipv6 = false;
+        config.lan.address = "10.10.10.254".into();
+        config.dhcp.start = "10.10.10.50".into();
+        config.dhcp.end = "10.10.10.240".into();
+        let text = nftables(&config);
+        for set in ["blocked", "paused"] {
+            assert!(text.contains(&format!(
+                "ether saddr @{set} oifname \"br-lan\" ip daddr != 10.10.10.0/24 reject"
+            )));
+        }
+        assert!(text.contains(
+            "iifname { \"br-lan\" } oifname \"br-lan\" ip daddr != 10.10.10.0/24 jump limit_up"
+        ));
+        assert!(text.contains(
+            "iifname \"br-lan\" ip saddr != 10.10.10.0/24 meta mark set meta mark | 0x01000000"
+        ));
+    }
+
+    #[test]
+    fn holds_are_put_in_place_in_both_tables() {
+        let held = Enforced {
+            paused: vec!["aa:bb:cc:00:11:22".into()],
+            slowed: vec!["aa:bb:cc:00:11:33".into(), "aa:bb:cc:00:11:44".into()],
+        };
+        let (main, meter) = enforced(&held);
+        assert_eq!(main, "flush set inet beacon paused\nadd element inet beacon paused { aa:bb:cc:00:11:22 }\nflush set inet beacon slowed\nadd element inet beacon slowed { aa:bb:cc:00:11:33, aa:bb:cc:00:11:44 }\n");
+        assert_eq!(meter, "flush set bridge beacon_meter slowed\nadd element bridge beacon_meter slowed { aa:bb:cc:00:11:33, aa:bb:cc:00:11:44 }\n");
+        let (main, meter) = enforced(&Enforced::default());
+        assert_eq!(
+            main,
+            "flush set inet beacon paused\nflush set inet beacon slowed\n"
+        );
+        assert_eq!(meter, "flush set bridge beacon_meter slowed\n");
+        assert_eq!(held.held("aa:bb:cc:00:11:22"), Held::Paused);
+        assert_eq!(held.held("aa:bb:cc:00:11:44"), Held::Slowed);
+        assert_eq!(held.held("aa:bb:cc:00:11:55"), Held::None);
     }
 
     #[test]

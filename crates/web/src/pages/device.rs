@@ -1,7 +1,7 @@
 //! One device's page: what it is using, and the rules the router applies
 //! to it.
 
-use beacon_proto::net::{ClientMsg, DeviceRule, Used};
+use beacon_proto::net::{ClientMsg, DeviceRole, DeviceRule, Used};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -10,8 +10,8 @@ use crate::pages::devices::{ago, icon_for, medium_word, toggle_block};
 use crate::pages::firewall::forward_sheet;
 use crate::route::go;
 use crate::store::store;
-use crate::ui::sheet::read;
-use crate::ui::{Icon, Panel, SetRow, Stat, Switch};
+use crate::ui::sheet::{read, read_select, SheetSelect, SheetText};
+use crate::ui::{pairs, Icon, Panel, SetRow, Stat, Switch};
 
 /// Use over some time, as its two directions.
 fn both_ways(used: Used) -> String {
@@ -125,12 +125,7 @@ fn Rules(
         let ip = ip();
         let mac = mac.get_untracked();
         if fixed.get_untracked() {
-            // A limit is matched by address, so it goes too.
-            store.edit(|draft| {
-                let rule = draft.rule_mut(&mac);
-                rule.fixed_ip.clear();
-                rule.limit_mbit = 0;
-            });
+            store.edit(|draft| draft.rule_mut(&mac).fixed_ip.clear());
         } else if ip.is_empty() {
             store.say("It has no address to reserve yet.");
         } else {
@@ -150,13 +145,15 @@ fn Rules(
     };
     let limit = move |_| {
         let current = rule.get_untracked();
-        if current.fixed_ip.is_empty() {
-            store.say("Switch on \"Always the same address\" first: the limit follows the address.");
-            return;
-        }
         let name = device.with_untracked(|d| d.as_ref().map(|d| d.name.clone()).unwrap_or_default());
-        let value = if current.limit_mbit == 0 { String::new() } else { current.limit_mbit.to_string() };
-        let input = NodeRef::<html::Input>::new();
+        let kind = match current.own_limit() {
+            Some(_) => "custom",
+            None if current.unlimited => "none",
+            None => "default",
+        };
+        let number = |mbit: u32| if mbit == 0 { String::new() } else { mbit.to_string() };
+        let (down_now, up_now) = (number(current.limit_mbit), number(current.limit_up_mbit));
+        let (choice, down, up) = (NodeRef::<html::Select>::new(), NodeRef::<html::Input>::new(), NodeRef::<html::Input>::new());
         let mac = mac.get_untracked();
         store.sheet.ask(
             format!("Speed limit for {name}"),
@@ -164,23 +161,44 @@ fn Rules(
             false,
             move || {
                 view! {
-                    <label class="field">
-                        <span class="field-label">"Megabits per second, each way"</span>
-                        <input node_ref=input id="sheet-input" type="text" inputmode="numeric" value=value.clone() placeholder="No limit" autocomplete="off" />
-                    </label>
-                    <p>"Leave it empty for no limit."</p>
+                    <SheetSelect
+                        label="Limit"
+                        id="limit-kind"
+                        node_ref=choice
+                        current=kind
+                        options=pairs(&[("default", "The house default"), ("none", "No limit"), ("custom", "Its own")])
+                    />
+                    <SheetText label="Its own: download, Mb/s" id="limit-down" node_ref=down value=down_now.clone() numeric=true />
+                    <SheetText label="Upload, Mb/s, if different" id="limit-up" node_ref=up value=up_now.clone() numeric=true />
+                    <p>"The house default is set under Fair sharing. A device with no limit is also never slowed for the data budget."</p>
+                    <p>"An access point (its type, below) has no house default and is not one of \"every device\" the data budget slows: everything behind it would share one limit. Its own limit, or holding it back, still applies."</p>
                 }
             },
             move || {
-                let text = read(input);
-                match (text.is_empty(), text.parse::<u32>()) {
-                    (true, _) => store.edit(|d| d.rule_mut(&mac).limit_mbit = 0),
-                    (false, Ok(limit)) => store.edit(|d| d.rule_mut(&mac).limit_mbit = limit),
-                    (false, Err(_)) => store.say("Enter a whole number of megabits, or nothing."),
+                let number = |input| {
+                    let text = read(input);
+                    if text.is_empty() { Some(0) } else { text.parse::<u32>().ok() }
+                };
+                let (kind, down, up) = (read_select(choice), number(down), number(up));
+                let (Some(down), Some(up)) = (down, up) else {
+                    store.say("Enter whole numbers of megabits.");
+                    return;
+                };
+                if kind == "custom" && down == 0 {
+                    store.say("Enter its own download limit.");
+                    return;
                 }
+                store.edit(|d| {
+                    let rule = d.rule_mut(&mac);
+                    let custom = kind == "custom";
+                    rule.limit_mbit = if custom { down } else { 0 };
+                    rule.limit_up_mbit = if custom { up } else { 0 };
+                    rule.unlimited = kind == "none";
+                });
             },
         );
     };
+    let default_limit = Memo::new(move |_| store.draft.with(|d| d.qos.default_limit_mbit));
 
     view! {
         <div id="device-rules">
@@ -237,13 +255,31 @@ fn Rules(
             </SetRow>
             <SetRow
                 title="Speed limit"
-                about=move || match (rule.with(|r| r.limit_mbit), fixed.get()) {
-                    (0, true) => "Unlimited.".to_owned(),
-                    (0, false) => "Unlimited. A limit needs the address reserved first.".to_owned(),
-                    (limit, _) => format!("At most {limit} Mb/s in each direction."),
+                about=move || {
+                    rule.with(|r| match (r.own_limit(), default_limit.get()) {
+                        (Some((down, up)), _) if down == up => format!("At most {down} Mb/s each way."),
+                        (Some((down, up)), _) => format!("At most {down} Mb/s down and {up} Mb/s up."),
+                        (None, _) if r.unlimited => "No limit, not even the house default.".to_owned(),
+                        (None, _) if r.role == DeviceRole::Ap => {
+                            "No limit: an access point has no house default, as everything behind it would share it.".to_owned()
+                        }
+                        (None, 0) => "No limit. The house has no default.".to_owned(),
+                        (None, mbit) => format!("The house default: at most {mbit} Mb/s each way."),
+                    })
                 }
             >
                 <button class="more" type="button" data-act="limit" on:click=limit>"Set"</button>
+            </SetRow>
+            <SetRow
+                title="Hold back when the allowance runs low"
+                about="When the data budget runs low, it slows or cuts off the devices chosen here, as set under Data budget."
+            >
+                <Switch
+                    label="Hold back when the allowance runs low"
+                    on=Signal::derive(move || rule.with(|r| r.hold))
+                    toggle=Callback::new(move |()| edit(|r| r.hold = !r.hold))
+                    attr:data-act="toggle-hold"
+                />
             </SetRow>
             <SetRow
                 title="Device type"

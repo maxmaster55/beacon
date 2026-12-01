@@ -1,7 +1,7 @@
 //! The device list: who is on the network, what each is using, and a
 //! switch for its internet.
 
-use beacon_proto::net::{Config, Device, Medium};
+use beacon_proto::net::{Config, Device, Held, Medium};
 use leptos::prelude::*;
 
 use crate::fmt;
@@ -241,6 +241,12 @@ fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>, #[prop(into)] sort
             </Show>
             <Show when=move || is_blocked.get()>
                 <Tag text="Blocked" kind="bad" />
+            </Show>
+            <Show when=move || device.with(|d| d.held == Held::Paused)>
+                <Tag text="Paused" kind="bad" />
+            </Show>
+            <Show when=move || device.with(|d| d.held == Held::Slowed)>
+                <Tag text="Slowed" />
             </Show>
             <Tag text=move || device.with(medium_word).to_owned() />
             <span class="rate">

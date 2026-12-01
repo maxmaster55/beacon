@@ -21,5 +21,14 @@ pub fn Sharing() -> impl IntoView {
             </div>
             <p class="note">"Use what a speed test measures, not what the contract says."</p>
         </Panel>
+        <Panel title="Each device's speed">
+            <p>
+                "A limit for every device that has none of its own, so no one device can take the whole line. It holds whether fair sharing is on or not. Set a device's own limit, or none, on its page."
+            </p>
+            <div class="form wide">
+                <NumberField label="Limit for each device without its own, Mb/s" bind=bind!(qos.default_limit_mbit) />
+            </div>
+            <p class="note">"0 for no limit."</p>
+        </Panel>
     }
 }

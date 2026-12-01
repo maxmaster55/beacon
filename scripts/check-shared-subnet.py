@@ -115,6 +115,28 @@ while True:
         load_rules()
         check('Beacon can block internet for a modem Wi-Fi-side device',rules.connect(wifi,'203.0.113.1',9000) is None)
         check('blocking internet preserves local access across the two Wi-Fi sides',rules.connect(wifi,'10.10.10.50',8000)=='10.10.10.60')
+        # Limits, and every hold Beacon has, put on the modem itself: its
+        # frames to the home network carry everyone's downloads, and must
+        # never be held. Each device's default is 8 Mb/s, 1000 kB/s.
+        modem_mac=json.loads(modem.run('ip','-j','link','show','home').stdout)[0]['address']
+        settings['qos']={'default_limit_mbit':8}
+        settings['devices']=[{'mac':modem_mac,'blocked':True,'limit_mbit':1,'hold':True,'bed_from':'23:00','bed_to':'07:00'}]
+        (work/'settings.json').write_text(json.dumps(settings))
+        sh(rules.BEACOND,'--data',str(work/'data'),'--render',str(work/'out'),'--config',str(work/'settings.json'))
+        load_rules()
+        server=internet.spawn(sys.executable,'-c',rules.FLOW,'9100')
+        daemons.append(server);server.stdout.readline()
+        rules.hold(str(work),paused=[modem_mac],slowed=[modem_mac])
+        for label,ns in (('AP-side',ap),('modem Wi-Fi-side',wifi)):
+            for way in ('down','up'):
+                got=rules.speed(ns,way,'203.0.113.1',9100)
+                check(f'with the modem blocked, limited, paused and slowed, a {label} client still gets the house default {way} ({got:.0f} kB/s)',rules.near(got,1000))
+        check('and the modem still reaches the home network',rules.connect(modem,'10.10.10.50',8000)=='10.10.10.1')
+        rules.hold(str(work),slowed=['02:00:00:00:00:50'])
+        for way in ('down','up'):
+            got=rules.speed(ap,way,'203.0.113.1',9100)
+            check(f'a slowed device is held to 2 Mb/s {way} in a shared subnet ({got:.0f} kB/s)',rules.near(got,250))
+        rules.hold(str(work))
         failed=rules.results.count(False)
         print(f'{len(rules.results)-failed} ok, {failed} fail')
         if failed:raise SystemExit(1)
