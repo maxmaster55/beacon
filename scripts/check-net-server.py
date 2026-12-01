@@ -15,6 +15,7 @@ import argparse
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 2
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 3
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -218,6 +219,43 @@ def run(port, data):
     check("loading the export makes it the draft", back is not None)
     ws.send({"type": "import", "json": "{not json"})
     check("something that is not settings is refused", "not Beacon settings" in (ws.of("error") or {}).get("text", ""))
+    staged(ws)
+
+    # ---- When the data budget runs low ---------------------------------------
+    ws.send({"type": "set_reading", "reading": {"remaining": 0, "total": GB}})
+    status = budget(ws, lambda b: b["state"] == "spent")
+    check("a spent allowance only warns by default", status and not status["holding"], status)
+    config = staged(ws)["draft"]
+    config["budget"].update(action="block", everyone=True)
+    set_draft(ws, config)
+    error = ws.of("error")
+    check("blocking every device is refused", error and "never for every device" in error["text"], error)
+    staged(ws)
+    config["budget"].update(action="slow", everyone=True, slow_mbit=2)
+    set_draft(ws, config)
+    staged(ws, lambda s: s["changes"])
+    ws.send({"type": "apply"})
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    slowed = lambda m: m["type"] == "snapshot" and m["budget"]["holding"] and all(
+        d["held"] == "slowed" for d in m["devices"] if d["online"] and d["mac"] != TV)
+    snap = ws.wait(slowed, 8)
+    check("an applied setting that trips the budget slows every device", snap is not None)
+    snap = ws.wait(lambda m: m["type"] == "snapshot" and not m["budget"]["holding"]
+                   and all(d["held"] == "none" for d in m["devices"]), 12)
+    check("going back from it lifts every hold", snap is not None)
+    event = ws.wait(lambda m: m["type"] == "event" and "no longer holds" in m["text"], 4)
+    check("and the activity says so", event is not None)
+    ws.send({"type": "apply"})
+    staged(ws, lambda s: s["confirm"] is not None)
+    ws.send({"type": "keep"})
+    staged(ws, lambda s: s["confirm"] is None)
+    check("kept, it holds", ws.wait(slowed, 8) is not None)
+    ws.send({"type": "release_budget"})
+    check("full speed until midnight is acknowledged",
+          ws.wait(lambda m: m["type"] == "notice" and "midnight" in m["text"], 6) is not None)
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    status = budget(ws, lambda b: b["released"] and not b["holding"])
+    check("and lifts the holds", status is not None, status)
     ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
     return cookie, ws.wait(lambda m: m["type"] == "snapshot", 4)
 
@@ -230,13 +268,24 @@ def after_restart(port, cookie, before, saved):
     snap = ws.wait(lambda m: m["type"] == "snapshot" and any(d["name"] == "Living-room TV" for d in m["devices"]), 8)
     check("device names survive a restart", snap is not None)
     ws.send({"type": "revisions"})
-    check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 1)
+    check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 2)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"], 8)
     # What was counted since the last save, at most half a minute, is lost;
     # what was saved comes back.
     check("the period's use and the provider's figure survive a restart",
           snap and snap["budget"]["reading"] == before["budget"]["reading"]
           and 0 < saved <= snap["internet"]["period_down"], snap and (saved, snap["internet"]["period_down"]))
+
+
+def listening(port, seconds=20):
+    """Waits for beacond to take connections: a busy machine starts it slowly."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.1)
 
 
 def saved_line(db):
@@ -263,7 +312,7 @@ def main():
         log = open(os.path.join(tmp, "beacond.log"), "w")
         server = subprocess.Popen(command, stderr=log, env=env)
         try:
-            time.sleep(0.8)
+            listening(port)
             cookie, before = run(port, os.path.join(tmp, "data"))
             # Use is saved every half minute: wait for a save to restart after.
             db = os.path.join(tmp, "data", "demo", "beacon.db")
@@ -274,7 +323,7 @@ def main():
             server.terminate()
             server.wait()
             server = subprocess.Popen(command, stderr=log, env=env)
-            time.sleep(0.8)
+            listening(port)
             after_restart(port, cookie, before, saved)
         finally:
             server.terminate()

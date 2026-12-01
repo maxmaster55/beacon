@@ -480,6 +480,30 @@ PROBE = r"""
     $('[data-act="discard"]').click();
     await wait(300);
 
+    // Limits: the house default, and what the budget does when it runs low.
+    await go("settings/sharing");
+    type($('[data-path="qos.default_limit_mbit"]'), "20");
+    await rep("a house default limit is a change to apply", await until(() => /1 change is/.test(barText())), barText());
+    await go("settings/budget");
+    $('[data-set="budget.action"][data-value="slow"]').click();
+    await rep("slowing devices asks which", await until(() => $('[data-set="budget.everyone"][data-value="true"]') && $('[data-path="budget.slow_mbit"]').value === "2"));
+    $('[data-set="budget.everyone"][data-value="true"]').click();
+    await rep("every device can be chosen for slowing", await until(() => $('[data-set="budget.everyone"][data-value="true"]').getAttribute("aria-pressed") === "true" && /3 changes are/.test(barText())), barText());
+    $('[data-set="budget.action"][data-value="block"]').click();
+    await rep("blocking every device is refused, and the choice put back", await until(() => /never for every device/.test($("#toast-text").textContent))
+      && await until(() => $('[data-set="budget.action"][data-value="slow"]').getAttribute("aria-pressed") === "true"), $("#toast-text").textContent);
+    await go("device/a8:23:fe:91:0c:5e");
+    $('[data-act="limit"]').click();
+    await wait(300);
+    $("#limit-kind").value = "custom";
+    $("#limit-down").value = "10";
+    $("#sheet-ok").click();
+    await rep("a device gets its own limit, without a reserved address", await until(() => /At most 10 Mb\/s each way/.test($("#device-rules").textContent)), $("#device-rules").textContent.slice(0, 400));
+    $('[data-act="toggle-hold"]').click();
+    await rep("a device can be chosen to be held back", await until(() => $('[data-act="toggle-hold"]').getAttribute("aria-checked") === "true"));
+    $('[data-act="discard"]').click();
+    await wait(300);
+
     // Devices can be ordered by what they used.
     await go("devices");
     $$("#dev-sort .filter").find((f) => /This period/.test(f.textContent)).click();
