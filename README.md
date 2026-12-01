@@ -90,7 +90,7 @@ version you can load again.
 | --- | --- |
 | Ports, bridges, addresses, WireGuard | Units in `/run/systemd/network`, then `networkctl reload` |
 | Firewall, NAT, forwards, per-device rules | The nftables table `inet beacon`, replaced as a whole |
-| Counting each device's downloads | The nftables table `bridge beacon_meter`, replaced as a whole. It is loaded after `inet beacon`, on its own: if the kernel refuses it, only the count is missing |
+| Counting and limiting each device's downloads | The nftables table `bridge beacon_meter`, replaced as a whole. It is loaded after `inet beacon`, on its own: if the kernel refuses it, only the count and the download limits are missing |
 | The modem on the home subnet | The nftables table `bridge beacon`, in that mode only |
 | DHCP, DNS, blocking | A `dnsmasq` that `beacond` runs and restarts if it dies |
 | Wi-Fi | A `hostapd` that `beacond` runs |
@@ -108,6 +108,22 @@ drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
 passes; its own table still decides what is allowed. Ports that Docker
 publishes stay reachable from the internet, as on any Docker host.
 
+`beacond --render DIR` writes the files your settings turn into without
+applying anything; add `--config FILE` to render a settings export.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--bind ADDR` | `127.0.0.1:8788` | Address to listen on |
+| `--web DIR` | `./web` | Folder with `index.html` and `pkg/` |
+| `--data DIR` | `/var/lib/beacon` as root, else `~/.local/share/beacon` | Database and generated files |
+| `--demo` | off | Simulate a home network; nothing real is touched |
+| `--render DIR` | | Write the generated files to `DIR` and exit |
+| `--config FILE` | | With `--render`: use this settings export |
+
+It needs `systemd-networkd`, `nft` and `dnsmasq`; `hostapd` and `iw` for
+Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
+`pppd` for PPPoE. Settings, Diagnostics lists which are missing.
+
 ## Data budget
 
 If your provider allows so much data a month, switch on Settings, Data
@@ -115,6 +131,27 @@ budget. Beacon keeps what was used each day, and warns when a share of
 the allowance is gone, when it is all gone, and when one day uses more
 than its share of what is left. Each device's use this period is on its
 page and in the device list.
+
+It can do more than warn, under "When it runs low", once the allowance is
+used up or a day has used its share (with that warning on):
+
+- **Slow devices down**: each device it holds is held to a speed of its
+  own (2 Mb/s unless you choose another, never below 1), on top of any
+  limit it has. Either the devices you chose on their pages ("Hold back
+  when the allowance runs low"), or every device except those whose limit
+  is "No limit".
+- **Cut chosen devices off**: the devices you chose lose the internet, as
+  in their bedtime. Never every device.
+
+A day's hold lifts at midnight; a hold for a used-up allowance lifts when
+the period renews, or as soon as a new figure from your provider or a
+larger allowance shows data left. "Full speed until midnight" lifts every
+hold for the rest of the day. The holds are not part of the settings:
+`beacond` works them out every two seconds and puts them in the firewall
+as two sets, which any reload of the rules empties. To take every hold
+away by hand, apply any change, restart `beacond`, or run
+`nft flush set inet beacon paused; nft flush set inet beacon slowed; nft flush set bridge beacon_meter slowed`
+(until the next two seconds, unless the budget is off or set to only warn).
 
 What Beacon counts, in its own firewall rules:
 
@@ -153,21 +190,28 @@ the provider gave the figure, in Unix seconds (`0` for now). A figure
 refused only because of the router's clock (taken in the future, or more
 than an hour ago) is tried again until the clock agrees.
 
-`beacond --render DIR` writes the files your settings turn into without
-applying anything; add `--config FILE` to render a settings export.
+## Speed limits
 
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--bind ADDR` | `127.0.0.1:8788` | Address to listen on |
-| `--web DIR` | `./web` | Folder with `index.html` and `pkg/` |
-| `--data DIR` | `/var/lib/beacon` as root, else `~/.local/share/beacon` | Database and generated files |
-| `--demo` | off | Simulate a home network; nothing real is touched |
-| `--render DIR` | | Write the generated files to `DIR` and exit |
-| `--config FILE` | | With `--render`: use this settings export |
+Each device can have a limit of its own, down and up, on its page; Fair
+sharing sets one for every device without its own; and a device set to
+"No limit" has neither, and is never slowed by the data budget. Limits go
+by the device's hardware address, so a device keeps its limit when its
+address changes. A limit on a device without a reserved address used to
+do nothing; it now holds.
 
-It needs `systemd-networkd`, `nft` and `dnsmasq`; `hostapd` and `iw` for
-Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
-`pppd` for PPPoE. Settings, Diagnostics lists which are missing.
+Limits are policers in the firewall: what goes over is dropped. Uploads
+are held at the router before they leave. Downloads are held as the
+router hands them to the device, after they have crossed the provider's
+line, so a limit saves data only because senders slow down when their
+packets are dropped. Download limits live in the meter table: if the
+kernel refuses it, the alert says downloads are neither counted nor
+limited, and only uploads are held.
+
+Limits and holds apply only to what a home device exchanges with the
+internet. The router itself (this page, SSH, DNS, DHCP, the VPN) and
+traffic between devices at home always go at full speed. With the modem on
+the home subnet, nothing Beacon does to the modem's own hardware address
+can hold the home network's downloads, which reach it from the modem.
 
 ## Before Beacon touches a real network
 
