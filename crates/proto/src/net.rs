@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -364,6 +364,8 @@ pub struct Qos {
     pub enabled: bool,
     pub down_mbit: u32,
     pub up_mbit: u32,
+    /// Each way, for every device without a limit of its own. 0 for none.
+    pub default_limit_mbit: u32,
 }
 
 /// Keeps a name on the internet pointing at this router.
@@ -401,6 +403,27 @@ pub struct Budget {
     pub warn_percent: u8,
     /// Warn when a day uses more than its share of what is left.
     pub pace: bool,
+    /// What happens, besides the alerts, once the allowance is used up or
+    /// a day has used its share.
+    pub action: BudgetAction,
+    /// For `Slow`: every device but those marked unlimited, rather than
+    /// only those marked to be held back.
+    pub everyone: bool,
+    /// For `Slow`: each held device's speed, each way.
+    pub slow_mbit: u32,
+}
+
+/// What the data budget does when it runs low.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetAction {
+    /// Only say so.
+    #[default]
+    Alert,
+    /// Slow devices down to `slow_mbit`.
+    Slow,
+    /// Cut the internet of the devices marked to be held back.
+    Block,
 }
 
 impl Budget {
@@ -416,6 +439,9 @@ impl Default for Budget {
             reset_day: 1,
             warn_percent: 80,
             pace: true,
+            action: BudgetAction::Alert,
+            everyone: false,
+            slow_mbit: 2,
         }
     }
 }
@@ -445,8 +471,16 @@ pub struct DeviceRule {
     /// No internet from `bed_from` to `bed_to`, as `HH:MM`.
     pub bed_from: String,
     pub bed_to: String,
-    /// 0 for no limit.
+    /// Its own speed limit, in Mb/s: downloads, and uploads unless
+    /// `limit_up_mbit` says otherwise. 0 for none of its own, so the house
+    /// default applies.
     pub limit_mbit: u32,
+    /// Its own upload limit, in Mb/s. 0 for the same as `limit_mbit`.
+    pub limit_up_mbit: u32,
+    /// No house default limit, and not slowed for the data budget.
+    pub unlimited: bool,
+    /// Held back when the data budget runs low.
+    pub hold: bool,
     /// Connection / infrastructure role override (`auto`, `wired`, `wireless`, `ap`, `modem`).
     pub role: DeviceRole,
 }
@@ -467,7 +501,20 @@ impl DeviceRule {
             && !self.blocked
             && !self.bedtime
             && self.limit_mbit == 0
+            && self.limit_up_mbit == 0
+            && !self.unlimited
+            && !self.hold
             && self.role == DeviceRole::Auto
+    }
+
+    /// Its own limits in Mb/s, down and up, when it has them.
+    pub fn own_limit(&self) -> Option<(u32, u32)> {
+        let up = if self.limit_up_mbit > 0 {
+            self.limit_up_mbit
+        } else {
+            self.limit_mbit
+        };
+        (self.limit_mbit > 0).then_some((self.limit_mbit, up))
     }
 }
 
@@ -592,6 +639,20 @@ pub struct Device {
     pub last_seen: u64,
     /// Joined and not looked at yet.
     pub is_new: bool,
+    /// What the router holds it to now, beyond its own rules.
+    #[serde(default)]
+    pub held: Held,
+}
+
+/// A device's internet, held back for the data budget or its bedtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Held {
+    #[default]
+    None,
+    Slowed,
+    /// No internet: its bedtime, or the data budget's block.
+    Paused,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -693,6 +754,10 @@ pub struct BudgetStatus {
     pub state: BudgetState,
     /// The provider's own figure, while it is the one in use.
     pub reading: Option<Reading>,
+    /// Devices are held back now.
+    pub holding: bool,
+    /// Someone asked for full speed until midnight.
+    pub released: bool,
 }
 
 /// Everything the page shows, sampled at one moment.
@@ -912,6 +977,8 @@ pub enum ClientMsg {
     },
     /// Go back to Beacon's own count.
     ClearReading,
+    /// Lift the data budget's holds until midnight.
+    ReleaseBudget,
 }
 
 /// `Device::today` was one number before it was split into down and up. A

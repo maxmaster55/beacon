@@ -127,6 +127,12 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
         ClientMsg::SetReading { reading } => budget::set_reading(shared, reading)
             .map(notice)
             .map_err(|refusal| refusal.reason),
+        ClientMsg::ReleaseBudget => {
+            budget::release(&shared.db, chrono::Local::now().date_naive());
+            Ok(notice(
+                "Full speed until midnight. The data budget holds devices back again tomorrow if it is still low.",
+            ))
+        }
         ClientMsg::ClearReading => {
             budget::clear_reading(shared);
             Ok(notice("The data budget follows Beacon's own count again."))
@@ -137,11 +143,16 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
 /// Puts the registry's current list into the snapshot, without waiting for
 /// the next observation.
 fn publish_devices(shared: &Shared) {
-    let devices = {
+    let mut devices = {
         let registry = shared.registry.lock().unwrap();
         let usage = shared.usage.lock().unwrap();
         registry.list(|mac| usage.of(mac))
     };
+    if let Some(enforced) = &*shared.enforced_sent.lock().unwrap() {
+        for device in &mut devices {
+            device.held = enforced.held(&device.mac);
+        }
+    }
     shared.snapshot.send_modify(|snapshot| {
         snapshot.alerts.retain(|alert| {
             // A device that has been looked at no longer needs attention.

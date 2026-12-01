@@ -9,10 +9,13 @@
 //! when the provider took the figure and when it arrived is not in that
 //! difference, which is why a figure more than an hour old is refused.
 
-use beacon_proto::net::{Budget, BudgetState, BudgetStatus, Reading};
+use beacon_proto::net::{
+    Budget, BudgetAction, BudgetState, BudgetStatus, Config, Device, DeviceRole, Link, Reading,
+};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 
+use crate::render::Enforced;
 use crate::usage::day_key;
 use crate::Shared;
 
@@ -40,7 +43,7 @@ pub struct Period {
 
 /// The provider's figure, and how it relates to Beacon's own count.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Held {
+pub struct Figure {
     pub reading: Reading,
     /// The first day of the period it belongs to, as YYYYMMDD.
     pub start: u32,
@@ -179,24 +182,26 @@ fn check(
 }
 
 /// Where the budget stands, or `None` while it is off. `counted` is
-/// Beacon's count of the line over the period, `today_used` its count today.
+/// Beacon's count of the line over the period, `today_used` its count today;
+/// `released` says someone asked for full speed until midnight.
 pub fn status(
     budget: &Budget,
     period: Period,
-    held: Option<&Held>,
+    figure: Option<&Figure>,
     counted: u64,
     today_used: u64,
     today: NaiveDate,
+    released: bool,
 ) -> Option<BudgetStatus> {
     if !budget.enabled {
         return None;
     }
-    let (allowance, used) = match held {
+    let (allowance, used) = match figure {
         // Wide enough that no stored figure can overflow, then back in range.
-        Some(held) => {
-            let used = i128::from(counted) + i128::from(held.adjust);
+        Some(figure) => {
+            let used = i128::from(counted) + i128::from(figure.adjust);
             (
-                held.reading.total,
+                figure.reading.total,
                 used.clamp(0, i128::from(u64::MAX)) as u64,
             )
         }
@@ -207,6 +212,8 @@ pub fn status(
     let today_share = allowance.saturating_sub(used).saturating_add(today_used) / days_left;
     let spent = used >= allowance;
     let heavy_day = budget.pace && !spent && today_used >= today_share;
+    // What trips the action: all used, or a heavy day the warning is on for.
+    let holding = (spent || heavy_day) && budget.action != BudgetAction::Alert && !released;
     let state = if spent {
         BudgetState::Spent
     } else if u128::from(used) * 100 >= u128::from(allowance) * u128::from(budget.warn_percent) {
@@ -225,7 +232,9 @@ pub fn status(
         today_share,
         heavy_day,
         state,
-        reading: held.map(|held| held.reading.clone()),
+        reading: figure.map(|figure| figure.reading.clone()),
+        holding,
+        released,
     })
 }
 
@@ -247,14 +256,14 @@ pub fn gb(bytes: u64) -> String {
 }
 
 /// The provider's figure from the last run, if one was given.
-pub fn load(db: &crate::db::Db) -> Option<Held> {
+pub fn load(db: &crate::db::Db) -> Option<Figure> {
     db.get(HELD_KEY)
         .and_then(|json| serde_json::from_str(&json).ok())
 }
 
 /// Stores the figure, or forgets it. Called with `shared.reading` held, so
 /// that nothing changes it in between.
-fn keep(shared: &Shared, slot: &mut Option<Held>, held: Option<Held>) {
+fn keep(shared: &Shared, slot: &mut Option<Figure>, held: Option<Figure>) {
     let json = held
         .as_ref()
         .map(|held| serde_json::to_string(held).expect("readings serialise"))
@@ -267,7 +276,7 @@ fn keep(shared: &Shared, slot: &mut Option<Held>, held: Option<Held>) {
 /// is for one period: it is in force only while today's period starts on
 /// the day the figure's did, so it stops counting once that period ends or
 /// the renewal day is moved.
-fn period_with(reset_day: u8, held: Option<&Held>, today: NaiveDate) -> (Period, bool) {
+fn period_with(reset_day: u8, held: Option<&Figure>, today: NaiveDate) -> (Period, bool) {
     let renews = held.and_then(|held| parse_day(&held.reading.renews_on));
     let now = period(reset_day, renews, today);
     match held {
@@ -281,7 +290,7 @@ fn period_with(reset_day: u8, held: Option<&Held>, today: NaiveDate) -> (Period,
 /// force. A figure out of force is kept, not dropped: a clock that is wrong
 /// for a while (before it is set at boot, say) must not lose it. The next
 /// figure, or Forget it, replaces it.
-pub fn current(shared: &Shared, budget: &Budget, today: NaiveDate) -> (Period, Option<Held>) {
+pub fn current(shared: &Shared, budget: &Budget, today: NaiveDate) -> (Period, Option<Figure>) {
     let held = shared.reading.lock().unwrap();
     let (period, in_force) = period_with(budget.reset_day, held.as_ref(), today);
     (period, held.clone().filter(|_| in_force))
@@ -309,7 +318,7 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal>
     // `used` is at most 100,000 GB and the count is clamped, so this
     // cannot overflow.
     let adjust = used as i64 - counted.min(i64::MAX as u64) as i64;
-    let held = Held {
+    let held = Figure {
         reading,
         start: day_key(period.start),
         adjust,
@@ -386,6 +395,107 @@ impl ReadingFile {
                 shared.db.set(FILE_SEEN_KEY, &stamp);
             }
         }
+    }
+}
+
+/// The day someone asked for full speed until midnight, as YYYYMMDD.
+const RELEASE_KEY: &str = "budget_release";
+
+/// Whether someone asked for full speed today.
+pub fn released(db: &crate::db::Db, today: NaiveDate) -> bool {
+    db.get(RELEASE_KEY).as_deref() == Some(day_key(today).to_string().as_str())
+}
+
+/// Full speed until midnight: the holds lift, and come back tomorrow if
+/// the budget still calls for them.
+pub fn release(db: &crate::db::Db, today: NaiveDate) {
+    db.set(RELEASE_KEY, &day_key(today).to_string());
+}
+
+/// Hardware addresses the data budget never holds back: the router's own
+/// ports, and the modem, which in a shared subnet carries everyone's
+/// internet. The rules spare them anyway; this keeps them out of the sets.
+pub fn spared(config: &Config, devices: &[Device], links: &[Link]) -> Vec<String> {
+    let modem = |device: &Device| {
+        (!config.wan.gateway.is_empty() && device.ip == config.wan.gateway)
+            || config
+                .rule_for(&device.mac)
+                .is_some_and(|rule| rule.role == DeviceRole::Modem)
+    };
+    let mut macs: Vec<String> = devices
+        .iter()
+        .filter(|device| modem(device))
+        .map(|device| device.mac.clone())
+        .chain(links.iter().map(|link| link.mac.to_ascii_lowercase()))
+        .collect();
+    macs.sort();
+    macs.dedup();
+    macs
+}
+
+/// The devices the data budget holds back now: those it cuts off, and
+/// those it slows. Nothing unless `status` says it is holding.
+pub fn enforce(
+    config: &Config,
+    status: Option<&BudgetStatus>,
+    devices: &[Device],
+    spared: &[String],
+) -> Enforced {
+    let mut held = Enforced::default();
+    if !status.is_some_and(|status| status.holding) {
+        return held;
+    }
+    let rule = |mac: &str| config.rule_for(mac);
+    let chosen = |mac: &str| rule(mac).is_some_and(|rule| rule.hold);
+    let mut macs: Vec<String> = devices
+        .iter()
+        .map(|device| device.mac.clone())
+        .filter(|mac| !spared.contains(mac))
+        .collect();
+    macs.sort();
+    match config.budget.action {
+        BudgetAction::Alert => {}
+        BudgetAction::Slow => {
+            held.slowed = macs
+                .into_iter()
+                .filter(|mac| config.budget.everyone || chosen(mac))
+                .filter(|mac| !rule(mac).is_some_and(|rule| rule.unlimited))
+                .collect();
+        }
+        // Never everyone: validation refuses it, and only chosen devices
+        // are taken here in any case.
+        BudgetAction::Block => held.paused = macs.into_iter().filter(|mac| chosen(mac)).collect(),
+    }
+    held
+}
+
+/// What to say when the data budget starts or stops holding devices back.
+pub fn news(config: &Config, status: Option<&BudgetStatus>, held: &Enforced) -> String {
+    let Some(status) = status.filter(|status| status.holding) else {
+        return "The data budget no longer holds devices back.".into();
+    };
+    let (why, until) = if status.state == BudgetState::Spent {
+        ("The data budget is used up", "the allowance renews")
+    } else {
+        ("Today has used its share of the data budget", "midnight")
+    };
+    let count = |n: usize| {
+        if n == 1 {
+            "1 device".to_owned()
+        } else {
+            format!("{n} devices")
+        }
+    };
+    match config.budget.action {
+        BudgetAction::Block => format!(
+            "{why}: {} cut off from the internet until {until}.",
+            count(held.paused.len())
+        ),
+        _ => format!(
+            "{why}: {} slowed to {} Mb/s until {until}.",
+            count(held.slowed.len()),
+            config.budget.slow_mbit
+        ),
     }
 }
 
@@ -470,7 +580,7 @@ mod tests {
 
     #[test]
     fn a_figure_lapses_when_its_period_ends_or_the_renewal_day_moves() {
-        let held = |renews_on: &str, start| Held {
+        let held = |renews_on: &str, start| Figure {
             reading: Reading {
                 remaining: 1,
                 total: 2,
@@ -552,11 +662,21 @@ mod tests {
             reset_day: 1,
             warn_percent: 80,
             pace: true,
+            ..Budget::default()
         };
         let today = date(2026, 11, 21);
         let span = period(1, None, today);
         let at = |budget: &Budget, counted: u64, today_used: u64| {
-            status(budget, span, None, counted * GB, today_used * GB, today).unwrap()
+            status(
+                budget,
+                span,
+                None,
+                counted * GB,
+                today_used * GB,
+                today,
+                false,
+            )
+            .unwrap()
         };
         // 10 days to go, today included, and 60 GB left this morning: 6 GB a day.
         let fine = at(&budget, 40, 0);
@@ -576,10 +696,19 @@ mod tests {
         assert_eq!(at(&budget, 46, 6).state, BudgetState::Fine);
         // The last day of the period has all that is left.
         let last = date(2026, 11, 30);
-        let status = status(&budget, period(1, None, last), None, 90 * GB, 0, last).unwrap();
+        let status = status(
+            &budget,
+            period(1, None, last),
+            None,
+            90 * GB,
+            0,
+            last,
+            false,
+        )
+        .unwrap();
         assert_eq!(status.today_share, 10 * GB);
         budget.enabled = false;
-        assert!(super::status(&budget, span, None, 0, 0, today).is_none());
+        assert!(super::status(&budget, span, None, 0, 0, today, false).is_none());
     }
 
     #[test]
@@ -591,7 +720,7 @@ mod tests {
         };
         let today = date(2026, 11, 21);
         // The provider said 30 GB of 140 were used when Beacon had counted 25.
-        let held = Held {
+        let held = Figure {
             reading: Reading {
                 remaining: 110 * GB,
                 total: 140 * GB,
@@ -602,22 +731,22 @@ mod tests {
             adjust: 5 * GB as i64,
         };
         let span = period(1, None, today);
-        let status = status(&budget, span, Some(&held), 27 * GB, 2 * GB, today).unwrap();
+        let status = status(&budget, span, Some(&held), 27 * GB, 2 * GB, today, false).unwrap();
         assert_eq!((status.allowance, status.used), (140 * GB, 32 * GB));
         assert_eq!(status.reading, Some(held.reading.clone()));
         // Beacon counted more than the provider: never below nothing.
-        let held = Held {
+        let held = Figure {
             adjust: -30 * GB as i64,
             ..held
         };
         assert_eq!(
-            super::status(&budget, span, Some(&held), 10 * GB, 0, today)
+            super::status(&budget, span, Some(&held), 10 * GB, 0, today, false)
                 .unwrap()
                 .used,
             0
         );
         // Figures stored before there was a ceiling cannot overflow anything.
-        let huge = Held {
+        let huge = Figure {
             reading: Reading {
                 remaining: 0,
                 total: u64::MAX,
@@ -626,14 +755,151 @@ mod tests {
             adjust: i64::MAX,
             ..held
         };
-        let status = super::status(&budget, span, Some(&huge), u64::MAX, u64::MAX, today).unwrap();
+        let status =
+            super::status(&budget, span, Some(&huge), u64::MAX, u64::MAX, today, false).unwrap();
         assert_eq!((status.used, status.state), (u64::MAX, BudgetState::Spent));
-        let huge = Held {
+        let huge = Figure {
             adjust: i64::MIN,
             ..huge
         };
-        let status = super::status(&budget, span, Some(&huge), 0, u64::MAX, today).unwrap();
+        let status = super::status(&budget, span, Some(&huge), 0, u64::MAX, today, false).unwrap();
         assert_eq!(status.used, 0);
         assert_eq!(status.today_share, u64::MAX / 10);
+    }
+
+    #[test]
+    fn the_action_trips_on_a_spent_budget_or_a_heavy_day_unless_released() {
+        let mut budget = Budget {
+            enabled: true,
+            allowance_gb: 100,
+            action: BudgetAction::Slow,
+            ..Budget::default()
+        };
+        let today = date(2026, 11, 21);
+        let span = period(1, None, today);
+        let at = |budget: &Budget, counted: u64, today_used: u64, released: bool| {
+            status(
+                budget,
+                span,
+                None,
+                counted * GB,
+                today_used * GB,
+                today,
+                released,
+            )
+            .unwrap()
+        };
+        assert!(!at(&budget, 40, 0, false).holding);
+        // A heavy day, and a spent allowance.
+        assert!(at(&budget, 46, 6, false).holding);
+        assert!(at(&budget, 100, 0, false).holding);
+        // Full speed until midnight.
+        let released = at(&budget, 100, 0, true);
+        assert!(!released.holding && released.released);
+        // Past the warning share alone trips nothing.
+        assert!(!at(&budget, 85, 0, false).holding);
+        // Without the heavy-day warning, only a spent allowance trips it.
+        budget.pace = false;
+        assert!(!at(&budget, 46, 6, false).holding && at(&budget, 100, 0, false).holding);
+        // Only alerts: nothing held.
+        budget.action = BudgetAction::Alert;
+        assert!(!at(&budget, 100, 0, false).holding);
+    }
+
+    fn device(mac: &str, ip: &str) -> Device {
+        Device {
+            mac: mac.into(),
+            ip: ip.into(),
+            ..Device::default()
+        }
+    }
+
+    #[test]
+    fn the_budget_holds_back_whom_it_should() {
+        const TV: &str = "aa:00:00:00:00:01";
+        const LAPTOP: &str = "aa:00:00:00:00:02";
+        const NAS: &str = "aa:00:00:00:00:03";
+        const MODEM: &str = "aa:00:00:00:00:04";
+        let devices = [
+            device(TV, "10.10.10.50"),
+            device(LAPTOP, "10.10.10.51"),
+            device(NAS, "10.10.10.52"),
+            device(MODEM, "10.10.10.1"),
+        ];
+        let mut config = Config::default();
+        config.wan.mode = beacon_proto::net::WanMode::Shared;
+        config.wan.gateway = "10.10.10.1".into();
+        config.rule_mut(TV).hold = true;
+        config.rule_mut(NAS).unlimited = true;
+        config.rule_mut(MODEM).hold = true;
+        let links = [Link {
+            mac: "AA:00:00:00:00:09".into(),
+            ..Link::default()
+        }];
+        let spared = spared(&config, &devices, &links);
+        assert_eq!(spared, [MODEM, "aa:00:00:00:00:09"]);
+        let holding = BudgetStatus {
+            holding: true,
+            ..BudgetStatus::default()
+        };
+        let enforce = |config: &Config| enforce(config, Some(&holding), &devices, &spared);
+
+        config.budget.action = BudgetAction::Slow;
+        assert_eq!(enforce(&config).slowed, [TV]);
+        config.budget.everyone = true;
+        // Everyone but the unlimited and the modem.
+        assert_eq!(enforce(&config).slowed, [TV, LAPTOP]);
+        assert!(enforce(&config).paused.is_empty());
+
+        config.budget.action = BudgetAction::Block;
+        // Even if it were asked to, Block takes only the chosen.
+        assert_eq!(enforce(&config).paused, [TV]);
+        assert!(enforce(&config).slowed.is_empty());
+        config.budget.everyone = false;
+        assert_eq!(enforce(&config).paused, [TV]);
+
+        // Not holding, or released: nothing.
+        let calm = BudgetStatus::default();
+        assert_eq!(
+            super::enforce(&config, Some(&calm), &devices, &spared),
+            Enforced::default()
+        );
+        assert_eq!(
+            super::enforce(&config, None, &devices, &spared),
+            Enforced::default()
+        );
+    }
+
+    #[test]
+    fn holds_are_announced_with_their_reason_and_end() {
+        let mut config = Config::default();
+        config.budget.action = BudgetAction::Slow;
+        let held = Enforced {
+            paused: Vec::new(),
+            slowed: vec!["a".into(), "b".into()],
+        };
+        let mut status = BudgetStatus {
+            holding: true,
+            state: BudgetState::Spent,
+            ..BudgetStatus::default()
+        };
+        assert_eq!(
+            news(&config, Some(&status), &held),
+            "The data budget is used up: 2 devices slowed to 2 Mb/s until the allowance renews."
+        );
+        status.state = BudgetState::Pace;
+        config.budget.action = BudgetAction::Block;
+        let held = Enforced {
+            paused: vec!["a".into()],
+            slowed: Vec::new(),
+        };
+        assert_eq!(
+            news(&config, Some(&status), &held),
+            "Today has used its share of the data budget: 1 device cut off from the internet until midnight."
+        );
+        assert_eq!(
+            news(&config, None, &held),
+            "The data budget no longer holds devices back."
+        );
     }
 }

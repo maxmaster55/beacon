@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beacon_proto::net::{
-    BudgetState, Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot,
-    Tool, Used, GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
+    BudgetAction, BudgetState, Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus,
+    Role, Snapshot, Tool, Used, GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
 };
 use beacon_proto::{Alert, Level};
 use chrono::{Datelike, Local, Timelike};
@@ -167,10 +167,19 @@ pub fn evaluate(
         );
     }
     if active && root && !metered {
+        // The meter also holds downloads to their limits; say what is lost.
+        let limited = config.qos.default_limit_mbit > 0
+            || config.budget.action == BudgetAction::Slow
+            || config.devices.iter().any(|rule| rule.own_limit().is_some());
         add(
             "meter".into(),
             Level::Warn,
-            "Downloads are not being counted per device.".into(),
+            if limited {
+                "Downloads are not being counted or limited per device: speed limits hold for uploads only."
+            } else {
+                "Downloads are not being counted per device."
+            }
+            .into(),
         );
     }
     if let Some(budget) = &snapshot.budget {
@@ -259,6 +268,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut line_counted = None;
     let mut dropped = Daily::default();
     let mut reading_file = budget::ReadingFile::default();
+    let mut was_holding = false;
     let mut day = 0;
     let mut tick: u64 = 0;
     let mut last = Instant::now();
@@ -282,7 +292,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         // The data budget's period, after any figure the provider left.
         reading_file.poll(&shared);
         let date = local.date_naive();
-        let (period, held) = budget::current(&shared, &config.budget, date);
+        let (period, figure) = budget::current(&shared, &config.budget, date);
         if line_counted != Some(seen.line_counted) {
             (line_down, line_up) = (Counter::default(), Counter::default());
             line_counted = Some(seen.line_counted);
@@ -321,7 +331,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             }
             usage.line()
         };
-        let devices = {
+        let mut devices = {
             let registry = shared.registry.lock().unwrap();
             let usage = shared.usage.lock().unwrap();
             registry.list(|mac| usage.of(mac))
@@ -437,12 +447,36 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             }
         };
 
-        // Bedtimes, by the clock.
-        let sleeping = asleep(&config, local.hour() * 60 + local.minute());
-        let changed = shared.asleep_sent.lock().unwrap().as_ref() != Some(&sleeping);
+        // The data budget, and whom it holds back.
+        let status = budget::status(
+            &config.budget,
+            period,
+            figure.as_ref(),
+            line_period.total(),
+            line_today.total(),
+            date,
+            budget::released(&shared.db, date),
+        );
+        let spared = budget::spared(&config, &devices, &seen.links);
+        let mut enforced = budget::enforce(&config, status.as_ref(), &devices, &spared);
+        let holding = status.as_ref().is_some_and(|status| status.holding);
+        if holding != was_holding {
+            shared.emit(budget::news(&config, status.as_ref(), &enforced));
+            was_holding = holding;
+        }
+        // Bedtimes, by the clock, are paused the same way.
+        enforced
+            .paused
+            .extend(asleep(&config, local.hour() * 60 + local.minute()));
+        enforced.paused.sort();
+        enforced.paused.dedup();
+        let changed = shared.enforced_sent.lock().unwrap().as_ref() != Some(&enforced);
         if changed {
-            shared.system.set_asleep(&sleeping).await;
-            *shared.asleep_sent.lock().unwrap() = Some(sleeping);
+            shared.system.set_enforced(&enforced).await;
+            *shared.enforced_sent.lock().unwrap() = Some(enforced.clone());
+        }
+        for device in &mut devices {
+            device.held = enforced.held(&device.mac);
         }
 
         for name in shared.system.supervise().await {
@@ -464,14 +498,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             },
             peers,
             alerts: Vec::new(),
-            budget: budget::status(
-                &config.budget,
-                period,
-                held.as_ref(),
-                line_period.total(),
-                line_today.total(),
-                date,
-            ),
+            budget: status,
         };
         let root = match &shared.system {
             crate::system::System::Real(real) => real.is_root(),
@@ -791,6 +818,11 @@ mod tests {
             keys(&snapshot, &config, false),
             [("meter".to_owned(), Level::Warn)]
         );
+        // With limits in place, the missing meter means downloads are not held to them.
+        let mut limited = config.clone();
+        limited.qos.default_limit_mbit = 20;
+        let found = evaluate(&snapshot, &limited, &[], false, true, false);
+        assert!(found[0].text.contains("not being counted or limited"));
 
         let gb = budget::GB;
         snapshot.budget = Some(BudgetStatus {

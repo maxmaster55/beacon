@@ -14,6 +14,7 @@ use crate::budget;
 use crate::db::{Db, Store};
 use crate::keys;
 use crate::observe::{Host, Observed, PeerSeen};
+use crate::render::Enforced;
 use crate::usage::{day_key, LINE};
 
 /// Seconds between two observations; traffic is simulated for that long.
@@ -34,7 +35,7 @@ struct State {
     wan_rx: u64,
     wan_tx: u64,
     dropped: u64,
-    asleep: Vec<String>,
+    enforced: Enforced,
 }
 
 pub struct Demo {
@@ -190,7 +191,7 @@ impl Demo {
                 wan_rx: 0,
                 wan_tx: 0,
                 dropped: 290,
-                asleep: Vec::new(),
+                enforced: Enforced::default(),
             }),
         }
     }
@@ -199,7 +200,7 @@ impl Demo {
         let mut state = self.state.lock().unwrap();
         state.tick += 1;
         let tick = state.tick;
-        let asleep = state.asleep.clone();
+        let enforced = state.enforced.clone();
         let (mut rx, mut tx) = (0u64, 0u64);
         let mut hosts = Vec::new();
         for (index, sim) in state.sims.iter_mut().enumerate() {
@@ -215,11 +216,11 @@ impl Demo {
             {
                 sim.host.ip = ip.to_owned();
             }
-            let cut = rule.is_some_and(|r| r.blocked) || asleep.contains(&sim.host.mac);
+            let cut = rule.is_some_and(|r| r.blocked) || enforced.paused.contains(&sim.host.mac);
             if sim.host.online && !cut {
                 let mut rate = sim.rate * (0.55 + 0.9 * noise(tick, index as u64));
-                if let Some(limit) = rule.map(|r| r.limit_mbit).filter(|limit| *limit > 0) {
-                    rate = rate.min(limit as f64 * 125_000.0);
+                if let Some(limit) = speed_cap(config, &enforced, &sim.host.mac) {
+                    rate = rate.min(f64::from(limit) * 125_000.0);
                 }
                 let down = (rate * STEP_SECS) as u64;
                 sim.host.down_total = sim.host.down_total.map(|total| total + down);
@@ -303,8 +304,8 @@ impl Demo {
         vec!["Demo mode: the settings were checked and saved. Nothing real was changed.".into()]
     }
 
-    pub fn set_asleep(&self, macs: &[String]) {
-        self.state.lock().unwrap().asleep = macs.to_vec();
+    pub fn set_enforced(&self, enforced: &Enforced) {
+        self.state.lock().unwrap().enforced = enforced.clone();
     }
 
     pub fn ping(&self) -> Option<f32> {
@@ -339,6 +340,24 @@ pub fn seed_usage(db: &Db, config: &Config, today: NaiveDate) {
         }
         db.save_usage(day_key(day), LINE, line);
     }
+}
+
+/// The slowest a pretend device's downloads may go, in Mb/s, as the rules
+/// would have it: its own limit, else the house default unless it is
+/// unlimited, and the data budget's slowing on top.
+fn speed_cap(config: &Config, enforced: &Enforced, mac: &str) -> Option<u32> {
+    let rule = config.rule_for(mac);
+    let own = match rule.and_then(|rule| rule.own_limit()) {
+        Some((down, _)) => Some(down),
+        None if rule.is_some_and(|rule| rule.unlimited) => None,
+        None => Some(config.qos.default_limit_mbit).filter(|mbit| *mbit > 0),
+    };
+    let slow = enforced
+        .slowed
+        .iter()
+        .any(|slowed| slowed == mac)
+        .then_some(config.budget.slow_mbit);
+    own.into_iter().chain(slow).min()
 }
 
 /// Settings for the pretend network, so the demo opens on a working router.
@@ -449,6 +468,47 @@ mod tests {
         assert!(db.usage_between(20261130, 20261201).is_empty());
         seed_usage(&db, &config, today);
         assert_eq!(db.usage_between(20261101, 20261130)[LINE].total(), line);
+    }
+
+    #[test]
+    fn limits_and_holds_shape_the_pretend_traffic() {
+        let mut config = sample_config();
+        let tv = "a8:23:fe:91:0c:5e";
+        let nothing = Enforced::default();
+        assert_eq!(speed_cap(&config, &nothing, tv), None);
+        config.qos.default_limit_mbit = 20;
+        assert_eq!(speed_cap(&config, &nothing, tv), Some(20));
+        config.rule_mut(tv).limit_mbit = 50;
+        assert_eq!(speed_cap(&config, &nothing, tv), Some(50));
+        let slowed = Enforced {
+            slowed: vec![tv.into()],
+            ..Enforced::default()
+        };
+        assert_eq!(speed_cap(&config, &slowed, tv), Some(2));
+        config.rule_mut(tv).limit_mbit = 0;
+        config.rule_mut(tv).unlimited = true;
+        assert_eq!(speed_cap(&config, &nothing, tv), None);
+
+        // A paused device goes quiet; a slowed one stays under its speed.
+        let demo = Demo::new();
+        let config = sample_config();
+        let total = |seen: &Observed| {
+            seen.hosts
+                .iter()
+                .find(|h| h.mac == tv)
+                .unwrap()
+                .down_total
+                .unwrap()
+        };
+        let first = total(&demo.observe(&config));
+        demo.set_enforced(&slowed);
+        let second = total(&demo.observe(&config));
+        assert!(second - first <= 2 * 125_000 * STEP_SECS as u64);
+        demo.set_enforced(&Enforced {
+            paused: vec![tv.into()],
+            ..Enforced::default()
+        });
+        assert_eq!(total(&demo.observe(&config)), second);
     }
 
     #[test]

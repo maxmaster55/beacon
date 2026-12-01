@@ -193,7 +193,7 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
         });
         stage.generation
     };
-    *shared.asleep_sent.lock().unwrap() = None;
+    *shared.enforced_sent.lock().unwrap() = None;
     broadcast(shared);
     let shared = shared.clone();
     tokio::spawn(async move {
@@ -265,7 +265,7 @@ async fn go_back(shared: &Arc<Shared>, why: &str, only: Option<u64>) -> Result<(
     if let Some(path) = &shared.config_file {
         crate::config_file::write(path, &previous)?;
     }
-    *shared.asleep_sent.lock().unwrap() = None;
+    *shared.enforced_sent.lock().unwrap() = None;
     shared.emit(why);
     broadcast(shared);
     result
