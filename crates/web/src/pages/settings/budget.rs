@@ -121,8 +121,13 @@ fn RunsLow() -> impl IntoView {
     let store = store();
     let action = bind!(budget.action).memo();
     let holding = move || store.snap.with(|s| s.budget.as_ref().is_some_and(|b| b.holding));
+    let tag = move || match store.snap.with(|s| s.budget.as_ref().map(|b| b.holding)) {
+        None => "Budget off",
+        Some(true) => "Holding back",
+        Some(false) => "Full speed",
+    };
     view! {
-        <Panel title="When it runs low" tag=move || if holding() { "Holding back" } else { "Full speed" }>
+        <Panel title="When it runs low" tag=tag>
             <p>
                 "Once the allowance is used up, or a day has used its share (with the heavy-day warning on), Beacon can do more than warn. It lifts again at midnight, or when the period renews."
             </p>
@@ -130,6 +135,7 @@ fn RunsLow() -> impl IntoView {
                 label="When it runs low"
                 bind=bind!(budget.action)
                 options=&[("alert", "Only warn"), ("slow", "Slow devices down"), ("block", "Cut chosen devices off")]
+                ask=block_only_chosen
             />
             <Show when=move || action.get() == BudgetAction::Slow>
                 <Choice
@@ -153,6 +159,19 @@ fn RunsLow() -> impl IntoView {
             </Show>
         </Panel>
     }
+}
+
+/// Cutting off is only ever for chosen devices: choosing it sets that too,
+/// so the draft stays valid whatever slowing was set to.
+fn block_only_chosen(action: &str) -> bool {
+    if action != "block" {
+        return false;
+    }
+    store().edit(|config| {
+        config.budget.action = BudgetAction::Block;
+        config.budget.everyone = false;
+    });
+    true
 }
 
 #[component]

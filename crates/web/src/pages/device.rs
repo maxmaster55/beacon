@@ -1,7 +1,7 @@
 //! One device's page: what it is using, and the rules the router applies
 //! to it.
 
-use beacon_proto::net::{ClientMsg, DeviceRule, Used};
+use beacon_proto::net::{ClientMsg, DeviceRole, DeviceRule, Used};
 use leptos::html;
 use leptos::prelude::*;
 
@@ -171,6 +171,7 @@ fn Rules(
                     <SheetText label="Its own: download, Mb/s" id="limit-down" node_ref=down value=down_now.clone() numeric=true />
                     <SheetText label="Upload, Mb/s, if different" id="limit-up" node_ref=up value=up_now.clone() numeric=true />
                     <p>"The house default is set under Fair sharing. A device with no limit is also never slowed for the data budget."</p>
+                    <p>"An access point (its type, below) has no house default and is not one of \"every device\" the data budget slows: everything behind it would share one limit. Its own limit, or holding it back, still applies."</p>
                 }
             },
             move || {
@@ -259,6 +260,9 @@ fn Rules(
                         (Some((down, up)), _) if down == up => format!("At most {down} Mb/s each way."),
                         (Some((down, up)), _) => format!("At most {down} Mb/s down and {up} Mb/s up."),
                         (None, _) if r.unlimited => "No limit, not even the house default.".to_owned(),
+                        (None, _) if r.role == DeviceRole::Ap => {
+                            "No limit: an access point has no house default, as everything behind it would share it.".to_owned()
+                        }
                         (None, 0) => "No limit. The house has no default.".to_owned(),
                         (None, mbit) => format!("The house default: at most {mbit} Mb/s each way."),
                     })

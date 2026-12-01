@@ -490,8 +490,8 @@ PROBE = r"""
     $('[data-set="budget.everyone"][data-value="true"]').click();
     await rep("every device can be chosen for slowing", await until(() => $('[data-set="budget.everyone"][data-value="true"]').getAttribute("aria-pressed") === "true" && /3 changes are/.test(barText())), barText());
     $('[data-set="budget.action"][data-value="block"]').click();
-    await rep("blocking every device is refused, and the choice put back", await until(() => /never for every device/.test($("#toast-text").textContent))
-      && await until(() => $('[data-set="budget.action"][data-value="slow"]').getAttribute("aria-pressed") === "true"), $("#toast-text").textContent);
+    await rep("choosing to cut devices off is only ever for chosen devices", await until(() => $('[data-set="budget.action"][data-value="block"]').getAttribute("aria-pressed") === "true"
+      && /2 changes are/.test(barText()) && !/never for every device/.test($("#toast-text").textContent)), barText() + " | " + $("#toast-text").textContent);
     await go("device/a8:23:fe:91:0c:5e");
     $('[data-act="limit"]').click();
     await wait(300);
