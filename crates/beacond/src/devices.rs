@@ -746,4 +746,147 @@ mod tests {
         assert_eq!(list(&registry)[0].name, "My TV");
         assert_eq!(list(&registry)[0].hostname, "new-hostname");
     }
+
+    /// Private addresses: the locally administered bit is set.
+    const PHONE_A: &str = "da:a1:19:00:00:01";
+    const PHONE_B: &str = "da:a1:19:00:00:02";
+
+    fn with_client_id(mac: &str, name: &str, client_id: &str) -> Host {
+        Host {
+            client_id: client_id.into(),
+            ..host(mac, name, 0)
+        }
+    }
+
+    fn keys(registry: &Registry) -> Vec<String> {
+        list(registry).into_iter().map(|device| device.mac).collect()
+    }
+
+    #[test]
+    fn a_new_address_with_the_same_client_id_is_the_same_device() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let (first, second) = ("00:11:22:33:44:01", "00:11:22:33:44:02");
+        registry.update(&[with_client_id(first, "", "ff:00:00:12:34")], 100, 2.0, true);
+        let update = registry.update(&[with_client_id(second, "", "ff:00:00:12:34")], 200, 2.0, true);
+        assert_eq!(keys(&registry), [first]);
+        assert_eq!(update.readdressed, [first]);
+        assert_eq!(list(&registry)[0].addresses, [second, first]);
+        // A client id that only repeats the address says nothing more.
+        let (third, fourth) = ("00:11:22:33:44:03", "00:11:22:33:44:04");
+        registry.update(&[with_client_id(third, "", &format!("01:{third}"))], 300, 2.0, true);
+        registry.update(&[with_client_id(fourth, "", &format!("01:{fourth}"))], 400, 2.0, true);
+        assert_eq!(keys(&registry).len(), 3);
+    }
+
+    #[test]
+    fn a_private_address_with_the_same_name_is_the_same_device() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(PHONE_A, "Pixel-7", 0)], 100, 2.0, true);
+        // Names are matched without regard to case.
+        let update = registry.update(&[host(PHONE_B, "pixel-7", 0)], 200, 2.0, true);
+        assert_eq!(keys(&registry), [PHONE_A]);
+        assert_eq!(update.readdressed, [PHONE_A]);
+        let device = &list(&registry)[0];
+        assert_eq!(device.addresses, [PHONE_B, PHONE_A]);
+        assert!(device.online);
+    }
+
+    #[test]
+    fn two_factory_addresses_with_one_name_stay_two_devices() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host("00:11:22:33:44:55", "android", 0)], 100, 2.0, true);
+        let update = registry.update(&[host("00:11:22:33:44:66", "android", 0)], 200, 2.0, true);
+        assert_eq!(keys(&registry).len(), 2);
+        assert!(update.readdressed.is_empty());
+    }
+
+    #[test]
+    fn a_name_already_online_is_another_device() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(PHONE_A, "iphone", 0), host(PHONE_B, "iphone", 0)], 100, 2.0, true);
+        assert_eq!(keys(&registry).len(), 2);
+        // And a tidy does not fold them while both are online.
+        let tidied = registry.tidy(100, &|_| false);
+        assert!(tidied.forget.is_empty());
+        assert_eq!(keys(&registry).len(), 2);
+    }
+
+    #[test]
+    fn rules_and_holds_follow_the_device_to_its_new_address() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(PHONE_A, "pixel-7", 0)], 100, 2.0, true);
+        registry.update(&[host(PHONE_B, "pixel-7", 0)], 200, 2.0, true);
+        let mut config = Config::default();
+        config.rule_mut(PHONE_A).blocked = true;
+        config.rule_mut(TV).limit_mbit = 5;
+        let expanded = registry.expand(&config);
+        let copy = expanded.rule_for(PHONE_B).expect("the new address has the rules");
+        assert!(copy.blocked);
+        // Settings themselves still name only the first address.
+        assert!(config.rule_for(PHONE_B).is_none());
+        assert_eq!(expanded.devices.len(), 3);
+        assert_eq!(
+            registry.spread(vec![PHONE_A.into(), TV.into()]),
+            [TV, PHONE_A, PHONE_B]
+        );
+    }
+
+    #[test]
+    fn a_tidy_folds_saved_records_of_one_device() {
+        let stored = |mac: &str, first_seen: u64, last_seen: u64, name: &str| Stored {
+            mac: mac.into(),
+            addresses: vec![mac.into()],
+            hostname: "pixel-7".into(),
+            name: name.into(),
+            first_seen,
+            last_seen,
+            ..Stored::default()
+        };
+        let older = stored(PHONE_A, 10, 50, "");
+        let newer = stored(PHONE_B, 20, 90, "Sam's phone");
+        let mut registry = Registry::new(vec![older, newer], Vendors::default());
+        let tidied = registry.tidy(100, &|_| false);
+        // The one the person named stays; the newer address comes first.
+        assert_eq!(tidied.forget, [PHONE_A]);
+        assert_eq!(keys(&registry), [PHONE_B]);
+        let device = &list(&registry)[0];
+        assert_eq!(device.addresses, [PHONE_B, PHONE_A]);
+        assert_eq!((device.first_seen, device.name.as_str()), (10, "Sam's phone"));
+        assert_eq!(tidied.save.len(), 1);
+        // Two records with rules of their own are left apart.
+        let mut registry = Registry::new(
+            vec![stored(PHONE_A, 10, 50, ""), stored(PHONE_B, 20, 90, "")],
+            Vendors::default(),
+        );
+        assert!(registry.tidy(100, &|_| true).forget.is_empty());
+    }
+
+    #[test]
+    fn a_tidy_ages_out_private_devices_it_could_never_recognise() {
+        let day = 86_400;
+        let away = |mac: &str, name: &str| Stored {
+            mac: mac.into(),
+            addresses: vec![mac.into()],
+            name: name.into(),
+            last_seen: day,
+            ..Stored::default()
+        };
+        let named = "da:a1:19:00:00:03";
+        let ruled = "da:a1:19:00:00:04";
+        let factory = "00:11:22:33:44:55";
+        let stored = vec![
+            away(PHONE_A, ""),
+            away(named, "Guest"),
+            away(ruled, ""),
+            away(factory, ""),
+        ];
+        let mut registry = Registry::new(stored, Vendors::default());
+        // Not yet a week.
+        assert!(registry.tidy(7 * day, &|key| key == ruled).forget.is_empty());
+        let tidied = registry.tidy(8 * day, &|key| key == ruled);
+        assert_eq!(tidied.forget, [PHONE_A]);
+        let mut left = keys(&registry);
+        left.sort();
+        assert_eq!(left, [factory, named, ruled]);
+    }
 }
