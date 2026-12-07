@@ -5,6 +5,7 @@
 //! come back. A change that cuts the person off from the router therefore
 //! undoes itself.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -147,20 +148,35 @@ pub fn discard(shared: &Shared) {
 /// been reloaded, which empties the sets of devices held back, so they are
 /// sent again on the next observation.
 async fn apply_system(shared: &Shared, config: &Config) -> Result<Vec<String>, String> {
-    let result = shared.system.apply(config).await;
+    // Rules name a device by its first address; the system needs every
+    // address it has used, or a phone that made a new one escapes them.
+    let expanded: Config = shared.registry.lock().unwrap().expand(config);
+    let result = shared.system.apply(&expanded).await;
     *shared.enforced_sent.lock().unwrap() = None;
     result
 }
 
-/// Puts the saved configuration on the system when the server starts, so
-/// the router routes after a reboot without anyone opening the page.
-pub async fn start(shared: &Arc<Shared>) {
-    let config = shared.stage.lock().unwrap().applied.clone();
+/// Puts what is applied on the system again: when the server starts, so
+/// the router routes after a reboot without anyone opening the page, and
+/// when a device with rules turns up with a new address.
+pub async fn reapply(shared: &Arc<Shared>) {
     let _guard = shared.applying.lock().await;
+    // Read under the lock, so a change applied meanwhile is not undone.
+    let config = shared.stage.lock().unwrap().applied.clone();
     match apply_system(shared, &config).await {
         Ok(_) => {}
-        Err(message) => beacon_kit::log!("the saved settings were not applied: {message}"),
+        Err(message) => beacon_kit::log!("the applied settings were not put on the system: {message}"),
     }
+}
+
+/// The devices any settings name: applied, waiting to be kept, or in the
+/// draft. A tidy never forgets those or folds two of them together.
+pub fn ruled(shared: &Shared) -> BTreeSet<String> {
+    let stage = shared.stage.lock().unwrap();
+    [&stage.applied, &stage.draft, stage.kept()]
+        .iter()
+        .flat_map(|config| config.devices.iter().map(|rule| rule.mac.clone()))
+        .collect()
 }
 
 /// Puts the draft on the system and starts the countdown.

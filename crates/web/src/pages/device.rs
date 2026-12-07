@@ -341,6 +341,12 @@ fn Facts(device: Memo<Option<beacon_proto::net::Device>>) -> impl IntoView {
         vec![
             ("Address", d.ip.clone(), false),
             ("Hardware address", d.mac.clone(), true),
+            // A phone with private addresses makes new ones; it is still this device.
+            (
+                "Also used",
+                d.addresses.iter().filter(|a| **a != d.mac).cloned().collect::<Vec<_>>().join(", "),
+                true,
+            ),
             ("Maker", d.vendor.clone(), false),
             ("Connection", format!("{}{signal}", medium_word(&d)), false),
             ("Calls itself", d.hostname.clone(), true),

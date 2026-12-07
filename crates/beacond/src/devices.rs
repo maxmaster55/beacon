@@ -1,10 +1,14 @@
 //! The devices Beacon knows: what it has seen join, what the person named
 //! them, and how much each is using.
+//!
+//! A device is known by the hardware address it was first seen with. A
+//! phone with private addresses may later use others; those are matched to
+//! it by [`Identity`] and kept in its record, so it stays one device.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use beacon_proto::net::{Device, Medium, Used};
+use beacon_proto::net::{is_private_mac, Config, Device, DeviceRule, Medium, Used};
 
 use crate::db::Stored;
 use crate::observe::Host;
@@ -13,6 +17,12 @@ use crate::usage::Counter;
 /// How long a device may stay unseen before its record is written, so a
 /// restart does not lose much. Its address or name changing writes at once.
 const SAVE_EVERY_SECS: u64 = 300;
+/// Addresses kept per device. A phone that makes a new one every day would
+/// otherwise grow its record, and its firewall rules, without end.
+const MAX_ADDRESSES: usize = 8;
+/// How long a device with a private address and nothing else to know it by
+/// is kept unseen. It cannot be recognised again, so it would only pile up.
+const FORGET_UNKNOWABLE_SECS: u64 = 7 * 86_400;
 
 struct Known {
     stored: Stored,
@@ -20,28 +30,64 @@ struct Known {
     online: bool,
     medium: Medium,
     signal: Option<i32>,
-    /// The kernel's counters, turned into what each observation added.
-    down_count: Counter,
-    up_count: Counter,
+    /// The kernel's counters for each address, turned into what each
+    /// observation added.
+    counters: HashMap<String, (Counter, Counter)>,
     down: f64,
     up: f64,
     saved_at: u64,
 }
 
-/// What one observation changed.
+/// What one observation, or a tidy, changed.
 #[derive(Default)]
 pub struct Update {
     /// Names of devices never seen before.
     pub joined: Vec<String>,
     /// Records to write to the database.
     pub save: Vec<Stored>,
-    /// What each device used since the last observation, by hardware address.
+    /// Records folded into another or aged out, to delete from the database.
+    pub forget: Vec<String>,
+    /// Devices that have an address they did not have before. Their rules
+    /// must be put on the system again to cover it.
+    pub readdressed: Vec<String>,
+    /// What each device used since the last observation, by its `mac`.
     pub used: Vec<(String, Used)>,
 }
 
 pub struct Registry {
     known: BTreeMap<String, Known>,
+    /// Which device each address belongs to, by its `mac`.
+    owners: HashMap<String, String>,
     vendors: Vendors,
+}
+
+/// What says two sightings are the same device.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Identity<'a> {
+    /// A DHCP client id that does not just repeat the address: it stays
+    /// when the address changes.
+    ClientId(&'a str),
+    /// The name a device with a private address gives. Weaker, but phones
+    /// keep it when they make a new address.
+    Hostname(String),
+    /// Nothing better: the address is the device.
+    Address(&'a str),
+}
+
+/// The client id, unless it is the usual type 1 plus the address itself,
+/// which changes with the address and so tells nothing more.
+fn stable_client_id<'a>(mac: &str, client_id: &'a str) -> Option<&'a str> {
+    (!client_id.is_empty() && client_id.strip_prefix("01:") != Some(mac)).then_some(client_id)
+}
+
+fn identity<'a>(mac: &'a str, client_id: &'a str, hostname: &str) -> Identity<'a> {
+    if let Some(id) = stable_client_id(mac, client_id) {
+        Identity::ClientId(id)
+    } else if is_private_mac(mac) && !hostname.is_empty() {
+        Identity::Hostname(hostname.to_ascii_lowercase())
+    } else {
+        Identity::Address(mac)
+    }
 }
 
 /// Hardware-address prefixes and who they belong to, from the system's copy
@@ -93,8 +139,7 @@ impl Vendors {
         let [a, b, c, ..] = bytes[..] else {
             return String::new();
         };
-        // Phones invent an address per network; the bit says so.
-        if a & 0x02 != 0 {
+        if is_private_mac(mac) {
             return "Private address".into();
         }
         self.0.get(&[a, b, c]).cloned().unwrap_or_default()
@@ -177,33 +222,118 @@ impl Known {
             first_seen: stored.first_seen,
             last_seen: stored.last_seen,
             is_new: !stored.seen,
+            addresses: stored.addresses.clone(),
             ..Device::default()
         }
+    }
+
+    /// The address in use now, or last.
+    fn address(&self) -> &str {
+        &self.stored.addresses[0]
+    }
+
+    fn identity(&self) -> Identity<'_> {
+        identity(self.address(), &self.stored.client_id, &self.stored.hostname)
+    }
+
+    fn fresh(stored: Stored, vendor: String) -> Known {
+        Known {
+            vendor,
+            online: false,
+            medium: Medium::Unknown,
+            signal: None,
+            counters: HashMap::new(),
+            down: 0.0,
+            up: 0.0,
+            saved_at: stored.last_seen,
+            stored,
+        }
+    }
+
+    /// Takes `other`, the same device under another record, into this one.
+    /// The newer of the two says what is current.
+    fn absorb(&mut self, other: Known) {
+        let (mine, theirs) = (&mut self.stored, other.stored);
+        let newer = theirs.last_seen > mine.last_seen;
+        let mut addresses = if newer {
+            [theirs.addresses, std::mem::take(&mut mine.addresses)].concat()
+        } else {
+            [std::mem::take(&mut mine.addresses), theirs.addresses].concat()
+        };
+        let mut kept = BTreeSet::new();
+        addresses.retain(|address| kept.insert(address.clone()));
+        mine.addresses = addresses;
+        if newer {
+            for (field, value) in [(&mut mine.ip, theirs.ip), (&mut mine.hostname, theirs.hostname)] {
+                if !value.is_empty() {
+                    *field = value;
+                }
+            }
+        }
+        if mine.name.is_empty() {
+            mine.name = theirs.name;
+        }
+        if mine.client_id.is_empty() {
+            mine.client_id = theirs.client_id;
+        }
+        mine.first_seen = mine.first_seen.min(theirs.first_seen);
+        mine.last_seen = mine.last_seen.max(theirs.last_seen);
+        mine.seen |= theirs.seen;
+        self.online |= other.online;
+        self.down += other.down;
+        self.up += other.up;
+        self.counters.extend(other.counters);
+    }
+
+    /// Drops the oldest addresses beyond [`MAX_ADDRESSES`]; returns them.
+    fn trim(&mut self) -> Vec<String> {
+        let addresses = &mut self.stored.addresses;
+        addresses.split_off(addresses.len().min(MAX_ADDRESSES))
     }
 }
 
 impl Registry {
     pub fn new(stored: Vec<Stored>, vendors: Vendors) -> Registry {
-        let known = stored
-            .into_iter()
-            .map(|stored| {
-                let vendor = vendors.of(&stored.mac);
-                let known = Known {
-                    vendor,
-                    online: false,
-                    medium: Medium::Unknown,
-                    signal: None,
-                    down_count: Counter::default(),
-                    up_count: Counter::default(),
-                    down: 0.0,
-                    up: 0.0,
-                    saved_at: stored.last_seen,
-                    stored,
-                };
-                (known.stored.mac.clone(), known)
-            })
-            .collect();
-        Registry { known, vendors }
+        let mut registry = Registry {
+            known: BTreeMap::new(),
+            owners: HashMap::new(),
+            vendors,
+        };
+        for mut stored in stored {
+            // Records from before addresses were kept have only their own.
+            if stored.addresses.is_empty() {
+                stored.addresses.push(stored.mac.clone());
+            }
+            let vendor = registry.vendors.of(&stored.addresses[0]);
+            registry.insert(Known::fresh(stored, vendor));
+        }
+        registry
+    }
+
+    fn insert(&mut self, known: Known) {
+        let key = &known.stored.mac;
+        self.owners.insert(key.clone(), key.clone());
+        for address in &known.stored.addresses {
+            self.owners.insert(address.clone(), key.clone());
+        }
+        self.known.insert(key.clone(), known);
+    }
+
+    /// The device `host` is, by its address or else by its identity.
+    fn owner_of(&self, host: &Host) -> Option<String> {
+        if let Some(key) = self.owners.get(&host.mac) {
+            return Some(key.clone());
+        }
+        let wanted = identity(&host.mac, &host.client_id, &host.hostname);
+        if let Identity::Address(_) = wanted {
+            return None;
+        }
+        // Two phones may share a name; one already online now is another device.
+        let busy = |known: &Known| matches!(wanted, Identity::Hostname(_)) && known.online;
+        self.known
+            .iter()
+            .find(|(_, known)| known.identity() == wanted && !busy(known))
+            .map(|(key, _)| key.clone())
     }
 
     /// Takes in one observation made `dt` seconds after the last. While
@@ -216,25 +346,29 @@ impl Registry {
             known.down = 0.0;
             known.up = 0.0;
         }
+        // Each device seen, and whether its record changed.
+        let mut touched: BTreeMap<String, bool> = BTreeMap::new();
+        // Addresses online now, to tell which one a device is using.
+        let mut online = BTreeSet::new();
         for host in hosts {
-            let fresh = !self.known.contains_key(&host.mac);
-            let known = self.known.entry(host.mac.clone()).or_insert_with(|| Known {
-                stored: Stored {
-                    mac: host.mac.clone(),
-                    first_seen: now,
-                    seen: settling,
-                    ..Stored::default()
-                },
-                vendor: String::new(),
-                online: false,
-                medium: Medium::Unknown,
-                signal: None,
-                down_count: Counter::default(),
-                up_count: Counter::default(),
-                down: 0.0,
-                up: 0.0,
-                saved_at: 0,
-            });
+            let (key, fresh) = match self.owner_of(host) {
+                Some(key) => (key, false),
+                None => {
+                    let stored = Stored {
+                        mac: host.mac.clone(),
+                        addresses: vec![host.mac.clone()],
+                        first_seen: now,
+                        seen: settling,
+                        ..Stored::default()
+                    };
+                    self.insert(Known {
+                        saved_at: 0,
+                        ..Known::fresh(stored, String::new())
+                    });
+                    (host.mac.clone(), true)
+                }
+            };
+            let known = self.known.get_mut(&key).expect("owners only name known devices");
             if known.vendor.is_empty() {
                 known.vendor = if host.vendor.is_empty() {
                     self.vendors.of(&host.mac)
@@ -243,43 +377,176 @@ impl Registry {
                 };
             }
             let mut changed = fresh;
+            if !known.stored.addresses.contains(&host.mac) {
+                // A new address is the one it uses now.
+                known.stored.addresses.insert(0, host.mac.clone());
+                self.owners.insert(host.mac.clone(), key.clone());
+                for dropped in known.trim() {
+                    if dropped != key {
+                        self.owners.remove(&dropped);
+                    }
+                }
+                update.readdressed.push(key.clone());
+                changed = true;
+            }
             if !host.hostname.is_empty() && host.hostname != known.stored.hostname {
                 known.stored.hostname = host.hostname.clone();
                 changed = true;
             }
-            if !host.ip.is_empty() && host.ip != known.stored.ip {
+            if let Some(id) = stable_client_id(&host.mac, &host.client_id) {
+                if id != known.stored.client_id {
+                    known.stored.client_id = id.to_owned();
+                    changed = true;
+                }
+            }
+            if !host.ip.is_empty() && host.ip != known.stored.ip && (host.online || !known.online) {
                 known.stored.ip = host.ip.clone();
                 changed = true;
             }
             if host.medium != Medium::Unknown {
                 known.medium = host.medium;
             }
-            known.signal = host.signal;
-            known.online = host.online;
+            if host.online {
+                known.signal = host.signal;
+                known.stored.last_seen = now;
+                online.insert(host.mac.clone());
+            }
+            known.online |= host.online;
             // A direction that could not be read leaves its counter alone.
+            let (down_count, up_count) = known.counters.entry(host.mac.clone()).or_default();
             let used = Used {
-                down: host
-                    .down_total
-                    .map_or(0, |total| known.down_count.take(total)),
-                up: host.up_total.map_or(0, |total| known.up_count.take(total)),
+                down: host.down_total.map_or(0, |total| down_count.take(total)),
+                up: host.up_total.map_or(0, |total| up_count.take(total)),
             };
             if dt > 0.0 {
-                known.down = used.down as f64 / dt;
-                known.up = used.up as f64 / dt;
+                known.down += used.down as f64 / dt;
+                known.up += used.up as f64 / dt;
             }
-            update.used.push((host.mac.clone(), used));
-            if host.online {
-                known.stored.last_seen = now;
-            }
-            if changed || now.saturating_sub(known.saved_at) >= SAVE_EVERY_SECS && host.online {
-                known.saved_at = now;
-                update.save.push(known.stored.clone());
-            }
+            update.used.push((key.clone(), used));
             if fresh && !settling {
                 update.joined.push(known.device().name);
             }
+            *touched.entry(key).or_default() |= changed;
+        }
+        for (key, mut changed) in touched {
+            let known = self.known.get_mut(&key).expect("touched devices are known");
+            // An address that went quiet gives way to one in use.
+            if !online.contains(known.address()) {
+                if let Some(at) = known.stored.addresses.iter().position(|a| online.contains(a)) {
+                    let address = known.stored.addresses.remove(at);
+                    known.stored.addresses.insert(0, address);
+                    changed = true;
+                }
+            }
+            if changed || now.saturating_sub(known.saved_at) >= SAVE_EVERY_SECS && known.online {
+                known.saved_at = now;
+                update.save.push(known.stored.clone());
+            }
         }
         update
+    }
+
+    /// Folds records that turn out to be one device into one, and forgets
+    /// devices with a private address that were away a long time and have
+    /// nothing to know them by. `has_rule` tells which records settings
+    /// name: those are kept, and two of them are never folded together, as
+    /// one set of rules would be lost.
+    pub fn tidy(&mut self, now: u64, has_rule: &dyn Fn(&str) -> bool) -> Update {
+        let mut update = Update::default();
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        {
+            let mut by_identity: HashMap<Identity<'_>, usize> = HashMap::new();
+            for (key, known) in &self.known {
+                let id = known.identity();
+                if let Identity::Address(_) = id {
+                    continue;
+                }
+                match by_identity.get(&id) {
+                    Some(&at) => groups[at].push(key.clone()),
+                    None => {
+                        by_identity.insert(id, groups.len());
+                        groups.push(vec![key.clone()]);
+                    }
+                }
+            }
+        }
+        for mut group in groups.into_iter().filter(|group| group.len() > 1) {
+            let online = group.iter().filter(|key| self.known[*key].online).count();
+            if online > 1 || group.iter().filter(|key| has_rule(key)).count() > 1 {
+                continue;
+            }
+            // The one settings name, else the one the person named, else the oldest.
+            group.sort_by_key(|key| {
+                let stored = &self.known[key].stored;
+                (!has_rule(key), stored.name.is_empty(), stored.first_seen)
+            });
+            let into = group.remove(0);
+            for key in group {
+                let other = self.known.remove(&key).expect("grouped devices are known");
+                self.known.get_mut(&into).expect("grouped devices are known").absorb(other);
+                update.forget.push(key);
+            }
+            let known = self.known.get_mut(&into).expect("grouped devices are known");
+            known.trim();
+            update.save.push(known.stored.clone());
+            let forgotten = &update.forget;
+            self.owners.retain(|_, owner| *owner != into && !forgotten.contains(owner));
+            let known = self.known.remove(&into).expect("grouped devices are known");
+            self.insert(known);
+            update.readdressed.push(into);
+        }
+        let unknowable: Vec<String> = self
+            .known
+            .iter()
+            .filter(|(key, known)| {
+                let stored = &known.stored;
+                !known.online
+                    && stored.addresses.iter().all(|address| is_private_mac(address))
+                    && matches!(known.identity(), Identity::Address(_))
+                    && stored.name.is_empty()
+                    && !has_rule(key)
+                    && now.saturating_sub(stored.last_seen) >= FORGET_UNKNOWABLE_SECS
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in unknowable {
+            self.remove(&key);
+            update.forget.push(key);
+        }
+        update
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.known.remove(key);
+        self.owners.retain(|_, owner| owner != key);
+    }
+
+    /// `config` with each device rule repeated for every other address the
+    /// device has used, so a phone that changed its address keeps its rules.
+    pub fn expand(&self, config: &Config) -> Config {
+        let mut expanded = config.clone();
+        for rule in &config.devices {
+            let Some(known) = self.known.get(&rule.mac) else { continue };
+            for address in known.stored.addresses.iter().filter(|address| **address != rule.mac) {
+                expanded.devices.push(DeviceRule {
+                    mac: address.clone(),
+                    ..rule.clone()
+                });
+            }
+        }
+        expanded
+    }
+
+    /// `keys` and every address the devices they name have used.
+    pub fn spread(&self, keys: Vec<String>) -> Vec<String> {
+        let mut all = BTreeSet::new();
+        for key in keys {
+            if let Some(known) = self.known.get(&key) {
+                all.extend(known.stored.addresses.iter().cloned());
+            }
+            all.insert(key);
+        }
+        all.into_iter().collect()
     }
 
     /// Everything known: online first, then by name. `used` gives a
@@ -328,7 +595,7 @@ impl Registry {
     pub fn forget(&mut self, mac: &str) -> bool {
         match self.known.get(mac) {
             Some(known) if !known.online => {
-                self.known.remove(mac);
+                self.remove(mac);
                 true
             }
             _ => false,
@@ -478,5 +745,148 @@ mod tests {
         registry.update(&[host(TV, "new-hostname", 0)], 104, 2.0, true);
         assert_eq!(list(&registry)[0].name, "My TV");
         assert_eq!(list(&registry)[0].hostname, "new-hostname");
+    }
+
+    /// Private addresses: the locally administered bit is set.
+    const PHONE_A: &str = "da:a1:19:00:00:01";
+    const PHONE_B: &str = "da:a1:19:00:00:02";
+
+    fn with_client_id(mac: &str, name: &str, client_id: &str) -> Host {
+        Host {
+            client_id: client_id.into(),
+            ..host(mac, name, 0)
+        }
+    }
+
+    fn keys(registry: &Registry) -> Vec<String> {
+        list(registry).into_iter().map(|device| device.mac).collect()
+    }
+
+    #[test]
+    fn a_new_address_with_the_same_client_id_is_the_same_device() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let (first, second) = ("00:11:22:33:44:01", "00:11:22:33:44:02");
+        registry.update(&[with_client_id(first, "", "ff:00:00:12:34")], 100, 2.0, true);
+        let update = registry.update(&[with_client_id(second, "", "ff:00:00:12:34")], 200, 2.0, true);
+        assert_eq!(keys(&registry), [first]);
+        assert_eq!(update.readdressed, [first]);
+        assert_eq!(list(&registry)[0].addresses, [second, first]);
+        // A client id that only repeats the address says nothing more.
+        let (third, fourth) = ("00:11:22:33:44:03", "00:11:22:33:44:04");
+        registry.update(&[with_client_id(third, "", &format!("01:{third}"))], 300, 2.0, true);
+        registry.update(&[with_client_id(fourth, "", &format!("01:{fourth}"))], 400, 2.0, true);
+        assert_eq!(keys(&registry).len(), 3);
+    }
+
+    #[test]
+    fn a_private_address_with_the_same_name_is_the_same_device() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(PHONE_A, "Pixel-7", 0)], 100, 2.0, true);
+        // Names are matched without regard to case.
+        let update = registry.update(&[host(PHONE_B, "pixel-7", 0)], 200, 2.0, true);
+        assert_eq!(keys(&registry), [PHONE_A]);
+        assert_eq!(update.readdressed, [PHONE_A]);
+        let device = &list(&registry)[0];
+        assert_eq!(device.addresses, [PHONE_B, PHONE_A]);
+        assert!(device.online);
+    }
+
+    #[test]
+    fn two_factory_addresses_with_one_name_stay_two_devices() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host("00:11:22:33:44:55", "android", 0)], 100, 2.0, true);
+        let update = registry.update(&[host("00:11:22:33:44:66", "android", 0)], 200, 2.0, true);
+        assert_eq!(keys(&registry).len(), 2);
+        assert!(update.readdressed.is_empty());
+    }
+
+    #[test]
+    fn a_name_already_online_is_another_device() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(PHONE_A, "iphone", 0), host(PHONE_B, "iphone", 0)], 100, 2.0, true);
+        assert_eq!(keys(&registry).len(), 2);
+        // And a tidy does not fold them while both are online.
+        let tidied = registry.tidy(100, &|_| false);
+        assert!(tidied.forget.is_empty());
+        assert_eq!(keys(&registry).len(), 2);
+    }
+
+    #[test]
+    fn rules_and_holds_follow_the_device_to_its_new_address() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(PHONE_A, "pixel-7", 0)], 100, 2.0, true);
+        registry.update(&[host(PHONE_B, "pixel-7", 0)], 200, 2.0, true);
+        let mut config = Config::default();
+        config.rule_mut(PHONE_A).blocked = true;
+        config.rule_mut(TV).limit_mbit = 5;
+        let expanded = registry.expand(&config);
+        let copy = expanded.rule_for(PHONE_B).expect("the new address has the rules");
+        assert!(copy.blocked);
+        // Settings themselves still name only the first address.
+        assert!(config.rule_for(PHONE_B).is_none());
+        assert_eq!(expanded.devices.len(), 3);
+        assert_eq!(
+            registry.spread(vec![PHONE_A.into(), TV.into()]),
+            [TV, PHONE_A, PHONE_B]
+        );
+    }
+
+    #[test]
+    fn a_tidy_folds_saved_records_of_one_device() {
+        let stored = |mac: &str, first_seen: u64, last_seen: u64, name: &str| Stored {
+            mac: mac.into(),
+            addresses: vec![mac.into()],
+            hostname: "pixel-7".into(),
+            name: name.into(),
+            first_seen,
+            last_seen,
+            ..Stored::default()
+        };
+        let older = stored(PHONE_A, 10, 50, "");
+        let newer = stored(PHONE_B, 20, 90, "Sam's phone");
+        let mut registry = Registry::new(vec![older, newer], Vendors::default());
+        let tidied = registry.tidy(100, &|_| false);
+        // The one the person named stays; the newer address comes first.
+        assert_eq!(tidied.forget, [PHONE_A]);
+        assert_eq!(keys(&registry), [PHONE_B]);
+        let device = &list(&registry)[0];
+        assert_eq!(device.addresses, [PHONE_B, PHONE_A]);
+        assert_eq!((device.first_seen, device.name.as_str()), (10, "Sam's phone"));
+        assert_eq!(tidied.save.len(), 1);
+        // Two records with rules of their own are left apart.
+        let mut registry = Registry::new(
+            vec![stored(PHONE_A, 10, 50, ""), stored(PHONE_B, 20, 90, "")],
+            Vendors::default(),
+        );
+        assert!(registry.tidy(100, &|_| true).forget.is_empty());
+    }
+
+    #[test]
+    fn a_tidy_ages_out_private_devices_it_could_never_recognise() {
+        let day = 86_400;
+        let away = |mac: &str, name: &str| Stored {
+            mac: mac.into(),
+            addresses: vec![mac.into()],
+            name: name.into(),
+            last_seen: day,
+            ..Stored::default()
+        };
+        let named = "da:a1:19:00:00:03";
+        let ruled = "da:a1:19:00:00:04";
+        let factory = "00:11:22:33:44:55";
+        let stored = vec![
+            away(PHONE_A, ""),
+            away(named, "Guest"),
+            away(ruled, ""),
+            away(factory, ""),
+        ];
+        let mut registry = Registry::new(stored, Vendors::default());
+        // Not yet a week.
+        assert!(registry.tidy(7 * day, &|key| key == ruled).forget.is_empty());
+        let tidied = registry.tidy(8 * day, &|key| key == ruled);
+        assert_eq!(tidied.forget, [PHONE_A]);
+        let mut left = keys(&registry);
+        left.sort();
+        assert_eq!(left, [factory, named, ruled]);
     }
 }

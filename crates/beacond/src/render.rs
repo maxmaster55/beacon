@@ -900,8 +900,18 @@ pub fn dnsmasq(config: &Config, run: &Path) -> String {
             config.dhcp.lease_hours,
         );
         writeln!(out, "dhcp-option=tag:home,option:domain-name,{domain}").unwrap();
+        // A device with several addresses has one rule per address, all
+        // with its fixed address. They go on one line: two lines claiming
+        // one address make dnsmasq refuse the second.
+        let mut fixed: Vec<(&str, Vec<&str>)> = Vec::new();
         for rule in config.devices.iter().filter(|r| !r.fixed_ip.is_empty()) {
-            writeln!(out, "dhcp-host={},{}", rule.mac, rule.fixed_ip).unwrap();
+            match fixed.iter_mut().find(|(ip, _)| *ip == rule.fixed_ip) {
+                Some((_, macs)) => macs.push(&rule.mac),
+                None => fixed.push((&rule.fixed_ip, vec![&rule.mac])),
+            }
+        }
+        for (ip, macs) in fixed {
+            writeln!(out, "dhcp-host={},{ip}", macs.join(",")).unwrap();
         }
         if guest_on(config) {
             let net = guest_net(config);
@@ -1443,6 +1453,18 @@ mod tests {
         assert!(text.contains("dhcp-leasefile=/var/lib/beacon/run/leases"));
         // With blocking off there is no blocklist to include.
         assert!(!dnsmasq(&router(), Path::new("/r")).contains("conf-file="));
+    }
+
+    #[test]
+    fn dnsmasq_reserves_one_address_for_all_of_a_devices_addresses() {
+        // What `Registry::expand` makes of a phone that used two addresses.
+        let mut config = full();
+        let mut other = config.rule_for("aa:bb:cc:00:11:33").unwrap().clone();
+        other.mac = "a6:00:00:00:00:01".into();
+        config.devices.push(other);
+        let text = dnsmasq(&config, Path::new("/r"));
+        assert!(text.contains("dhcp-host=aa:bb:cc:00:11:33,a6:00:00:00:00:01,192.168.1.42\n"));
+        assert_eq!(text.matches("dhcp-host=").count(), 1);
     }
 
     #[test]
