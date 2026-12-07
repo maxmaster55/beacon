@@ -416,18 +416,19 @@ impl Real {
                 },
             );
         }
-        for (mac, ip, name) in leases {
-            let host = hosts.entry(mac.clone()).or_insert_with(|| Host {
-                mac,
-                ip: ip.clone(),
+        for lease in leases {
+            let host = hosts.entry(lease.mac.clone()).or_insert_with(|| Host {
+                mac: lease.mac,
+                ip: lease.ip.clone(),
                 ..Host::default()
             });
             if !host.online {
-                host.ip = ip;
+                host.ip = lease.ip;
             }
-            if !name.is_empty() {
-                host.hostname = name;
+            if !lease.name.is_empty() {
+                host.hostname = lease.name;
             }
+            host.client_id = lease.client_id;
         }
         // Speaking to each known address keeps the kernel's view fresh, so a
         // device that has left is noticed. Port 9 discards what it gets.

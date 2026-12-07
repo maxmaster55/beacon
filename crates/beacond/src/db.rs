@@ -48,6 +48,10 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (day, who)
     ) WITHOUT ROWID;
 ",
+    "
+    ALTER TABLE devices ADD COLUMN addresses TEXT NOT NULL DEFAULT '';  -- space-separated, newest first
+    ALTER TABLE devices ADD COLUMN client_id TEXT NOT NULL DEFAULT '';
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -58,7 +62,14 @@ const HISTORY_POINTS: u64 = 120;
 /// What is remembered about a device between runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stored {
+    /// The address it was first seen with. Rules and the page know it by
+    /// this, even after it moves to another.
     pub mac: String,
+    /// Every address it has used, the one in use now first.
+    pub addresses: Vec<String>,
+    /// DHCP client id, kept when it tells the device apart better than its
+    /// address does.
+    pub client_id: String,
     /// The name the person gave it, or empty.
     pub name: String,
     pub hostname: String,
@@ -91,11 +102,14 @@ impl Store for Db {
     fn devices(&self) -> Vec<Stored> {
         self.run("read devices", |c| {
             let mut statement = c.prepare(
-                "SELECT mac, name, hostname, ip, first_seen, last_seen, seen FROM devices",
+                "SELECT mac, name, hostname, ip, first_seen, last_seen, seen, addresses, client_id FROM devices",
             )?;
             let rows = statement.query_map([], |row| {
+                let addresses: String = row.get(7)?;
                 Ok(Stored {
                     mac: row.get(0)?,
+                    addresses: addresses.split_whitespace().map(str::to_owned).collect(),
+                    client_id: row.get(8)?,
                     name: row.get(1)?,
                     hostname: row.get(2)?,
                     ip: row.get(3)?,
@@ -112,10 +126,12 @@ impl Store for Db {
     fn save_device(&self, d: &Stored) {
         self.run("save device", |c| {
             c.execute(
-                "INSERT INTO devices (mac, name, hostname, ip, first_seen, last_seen, seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO devices (mac, name, hostname, ip, first_seen, last_seen, seen, addresses, client_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (mac) DO UPDATE SET name = excluded.name, hostname = excluded.hostname,
-                     ip = excluded.ip, last_seen = excluded.last_seen, seen = excluded.seen",
+                     ip = excluded.ip, first_seen = MIN(first_seen, excluded.first_seen),
+                     last_seen = excluded.last_seen,
+                     seen = excluded.seen, addresses = excluded.addresses, client_id = excluded.client_id",
                 params![
                     d.mac,
                     d.name,
@@ -123,7 +139,9 @@ impl Store for Db {
                     d.ip,
                     d.first_seen,
                     d.last_seen,
-                    d.seen
+                    d.seen,
+                    d.addresses.join(" "),
+                    d.client_id
                 ],
             )
         });
@@ -276,6 +294,13 @@ mod tests {
         // When it was first seen never changes.
         assert_eq!(stored[0].first_seen, 10);
         assert!(stored[0].seen);
+        assert!(stored[0].addresses.is_empty());
+        device.addresses = vec!["da:00:00:00:00:02".into(), "aa:bb:cc:00:11:22".into()];
+        device.client_id = "ff:00:01".into();
+        db.save_device(&device);
+        let stored = db.devices();
+        assert_eq!(stored[0].addresses, device.addresses);
+        assert_eq!(stored[0].client_id, "ff:00:01");
         db.forget_device(&device.mac);
         assert!(db.devices().is_empty());
     }

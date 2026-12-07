@@ -542,6 +542,15 @@ impl DeviceRule {
     }
 }
 
+/// True for an address the device made up rather than one from its maker:
+/// the locally administered bit of the first byte is set. Phones use these
+/// for privacy, and may change them.
+pub fn is_private_mac(mac: &str) -> bool {
+    mac.get(..2)
+        .and_then(|byte| u8::from_str_radix(byte, 16).ok())
+        .is_some_and(|byte| byte & 0x02 != 0)
+}
+
 impl Config {
     pub fn rule_for(&self, mac: &str) -> Option<&DeviceRule> {
         self.devices.iter().find(|rule| rule.mac == mac)
@@ -666,6 +675,10 @@ pub struct Device {
     /// What the router holds it to now, beyond its own rules.
     #[serde(default)]
     pub held: Held,
+    /// Every hardware address it has used, the one in use now first. A
+    /// phone with private addresses changes it; `mac` stays as it was.
+    #[serde(default)]
+    pub addresses: Vec<String>,
 }
 
 /// A device's internet, held back for the data budget or its bedtime.
@@ -1044,6 +1057,25 @@ fn used_or_total<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Used, D::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_addresses_are_told_by_their_locally_administered_bit() {
+        assert!(is_private_mac("da:a1:19:00:00:01"));
+        assert!(is_private_mac("02:00:00:00:00:01"));
+        assert!(is_private_mac("FE:00:00:00:00:01"));
+        assert!(!is_private_mac("a8:23:fe:91:0c:5e"));
+        assert!(!is_private_mac("00:11:22:33:44:55"));
+        assert!(!is_private_mac(""));
+    }
+
+    #[test]
+    fn a_device_from_an_older_server_still_loads() {
+        let device: Device = serde_json::from_str(
+            r#"{"mac":"aa:bb:cc:00:11:22","name":"TV","named":false,"hostname":"","vendor":"","kind":"tv","ip":"","online":false,"medium":"unknown","signal_dbm":null,"down":0,"up":0,"first_seen":0,"last_seen":0,"is_new":false}"#,
+        )
+        .unwrap();
+        assert!(device.addresses.is_empty());
+    }
 
     #[test]
     fn a_config_from_an_older_version_still_loads() {

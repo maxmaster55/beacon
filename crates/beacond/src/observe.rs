@@ -12,6 +12,8 @@ pub struct Host {
     pub mac: String,
     pub ip: String,
     pub hostname: String,
+    /// What the device calls itself to the DHCP server (option 61), or "".
+    pub client_id: String,
     /// Known only in demo mode; otherwise looked up from the hardware address.
     pub vendor: String,
     pub medium: Medium,
@@ -112,18 +114,29 @@ pub fn parse_neigh(json: &str) -> Vec<Neighbour> {
         .collect()
 }
 
+/// One line of dnsmasq's lease file. Name and client id are "" when the
+/// device gave none.
+#[derive(Debug, PartialEq)]
+pub struct Lease {
+    pub mac: String,
+    pub ip: String,
+    pub name: String,
+    pub client_id: String,
+}
+
 /// dnsmasq's lease file: `expiry mac ip hostname client-id` per line.
-/// Returns hardware address, address and name ("" when the device gave none).
-pub fn parse_leases(text: &str) -> Vec<(String, String, String)> {
+pub fn parse_leases(text: &str) -> Vec<Lease> {
+    let given = |field: Option<&str>| field.filter(|f| *f != "*").unwrap_or("").to_owned();
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let _expiry = fields.next()?;
             let mac = fields.next()?.to_ascii_lowercase();
             let ip = fields.next()?.to_owned();
-            let name = fields.next().filter(|n| *n != "*").unwrap_or("").to_owned();
+            let name = given(fields.next());
+            let client_id = given(fields.next()).to_ascii_lowercase();
             // IPv6 leases carry an IAID where the hardware address would be.
-            (mac.len() == 17 && ip.contains('.')).then_some((mac, ip, name))
+            (mac.len() == 17 && ip.contains('.')).then_some(Lease { mac, ip, name, client_id })
         })
         .collect()
 }
@@ -260,16 +273,18 @@ mod tests {
         assert_eq!(
             parse_leases(text),
             [
-                (
-                    "a8:23:fe:91:0c:5e".to_owned(),
-                    "192.168.1.42".to_owned(),
-                    "lgwebostv".to_owned()
-                ),
-                (
-                    "aa:bb:cc:00:11:22".to_owned(),
-                    "192.168.1.61".to_owned(),
-                    String::new()
-                ),
+                Lease {
+                    mac: "a8:23:fe:91:0c:5e".into(),
+                    ip: "192.168.1.42".into(),
+                    name: "lgwebostv".into(),
+                    client_id: "01:a8:23:fe:91:0c:5e".into(),
+                },
+                Lease {
+                    mac: "aa:bb:cc:00:11:22".into(),
+                    ip: "192.168.1.61".into(),
+                    name: String::new(),
+                    client_id: String::new(),
+                },
             ]
         );
     }
