@@ -336,7 +336,7 @@ async fn main() {
     // cannot arrive before SIGUSR1 has a handler.
     let confirm_signal =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1());
-    stage::start(&shared).await;
+    stage::reapply(&shared).await;
     if let Some(config) = file_config {
         let changed = shared.stage.lock().unwrap().applied != config;
         if changed {

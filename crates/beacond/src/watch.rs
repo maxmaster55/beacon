@@ -1,7 +1,7 @@
 //! The loops that keep Beacon's picture of the network current, and the
 //! chores that run by the clock: bedtimes, blocklists, the dynamic name.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ use crate::budget::{self, gb};
 use crate::db::Store;
 use crate::observe::Observed;
 use crate::usage::Counter;
-use crate::{blocklist, render, validate, Shared};
+use crate::devices::Update;
+use crate::{blocklist, render, stage, validate, Shared};
 
 const OBSERVE_EVERY: Duration = Duration::from_secs(2);
 /// A history point is stored every this many observations.
@@ -275,7 +276,9 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut connected: Vec<u32> = Vec::new();
     loop {
         let config = shared.stage.lock().unwrap().applied.clone();
-        let mut seen: Observed = shared.system.observe(&config).await;
+        // A role given to a device holds for every address it has used.
+        let expanded: Config = shared.registry.lock().unwrap().expand(&config);
+        let mut seen: Observed = shared.system.observe(&expanded).await;
         let metered = seen.metered;
         let dt = last.elapsed().as_secs_f64().max(0.001);
         last = Instant::now();
@@ -310,11 +313,13 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             SETTLE_SECS
         };
         let settling = now.saturating_sub(born) < settle;
-        let update = shared
-            .registry
-            .lock()
-            .unwrap()
-            .update(&seen.hosts, now, dt, settling);
+        // Taken before the registry: `stage::message` locks them the other way round.
+        let ruled: BTreeSet<String> = stage::ruled(&shared);
+        let (update, tidied): (Update, Update) = {
+            let mut registry = shared.registry.lock().unwrap();
+            let update = registry.update(&seen.hosts, now, dt, settling);
+            (update, registry.tidy(now, &|key| ruled.contains(key)))
+        };
         // The database is written with only `usage` held.
         let (line_today, line_period) = {
             let mut usage = shared.usage.lock().unwrap();
@@ -335,8 +340,17 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             let usage = shared.usage.lock().unwrap();
             registry.list(|mac| usage.of(mac))
         };
-        for stored in &update.save {
+        // Forgotten last: a record folded away this time may also be in `update.save`.
+        for stored in update.save.iter().chain(&tidied.save) {
             shared.db.save_device(stored);
+        }
+        for key in &tidied.forget {
+            shared.db.forget_device(key);
+        }
+        // A device with rules that has a new address needs them on it too.
+        let mut readdressed = update.readdressed.iter().chain(&tidied.readdressed);
+        if readdressed.any(|key| config.rule_for(key).is_some()) {
+            stage::reapply(&shared).await;
         }
         for name in &update.joined {
             shared.emit(format!("{name} joined the network for the first time."));
@@ -468,8 +482,13 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         enforced
             .paused
             .extend(asleep(&config, local.hour() * 60 + local.minute()));
-        enforced.paused.sort();
-        enforced.paused.dedup();
+        // Holds name a device by its first address; they cover every one it
+        // has used. `spread` also sorts and drops repeats.
+        {
+            let registry = shared.registry.lock().unwrap();
+            enforced.paused = registry.spread(std::mem::take(&mut enforced.paused));
+            enforced.slowed = registry.spread(std::mem::take(&mut enforced.slowed));
+        }
         if render::active(&config) {
             // Not while settings are being applied: a reload in between would
             // empty the sets after they were filled.
