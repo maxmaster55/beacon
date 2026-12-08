@@ -63,7 +63,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 4
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 5
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -312,6 +312,25 @@ def after_restart(port, cookie, before, saved):
           snap and snap["budget"]["login"])
     hello = ws.of("hello")
     check("the provider's password is in no event", hello and LOGIN["password"] not in json.dumps(hello["events"]))
+    status, _, _ = request(port, "POST", "/api/logout", {}, cookie)
+    check("logging out is acknowledged", status == 200, status)
+    ws.send({"type": "revisions"})
+    answered, closed = False, False
+    deadline = time.time() + 8
+    while time.time() < deadline and not closed:
+        try:
+            frame = ws.raw(max(0.05, deadline - time.time()))
+        except (ConnectionError, OSError):
+            closed = True
+            break
+        if frame is None:
+            break
+        if frame[0] == 0x8:
+            closed = True
+        elif frame[0] == 0x1 and json.loads(frame[1])["type"] == "revisions":
+            answered = True
+    check("a socket open before the logout runs no more commands and closes", closed and not answered,
+          (closed, answered))
 
 
 def listening(port, seconds=20):
