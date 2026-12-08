@@ -1,5 +1,13 @@
 # Beacon
 
+**Turn a Linux box into your home router, run from one friendly page.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
+
+<img src="docs/screenshots/beacon-overview.png" alt="Beacon's overview: devices online, traffic and the state of the internet connection" width="100%">
+
 Beacon makes a Linux box your home router, managed from a browser: devices,
 firewall, Wi-Fi, DHCP and DNS with ad blocking, VPN, and every setting
 behind them. It is one small Rust server (`beacond`) with a Rust and
@@ -304,3 +312,18 @@ python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser
 python3 scripts/check-net-web.py --only motion   # just how lists and widgets move
 ```
+
+## API
+
+Everything the page does goes through a JSON + WebSocket API, usable from
+scripts and apps with a bearer token. See [docs/api.md](docs/api.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for
+reporting vulnerabilities. This project follows the
+[Contributor Covenant](CODE_OF_CONDUCT.md).
+
+## Licence
+
+[MIT](LICENSE).
