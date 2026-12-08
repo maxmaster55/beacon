@@ -3,6 +3,11 @@
 //! The password is stored as an Argon2 hash. A session is a random token in
 //! an HttpOnly cookie; only its SHA-256 is stored, so the database alone
 //! cannot be used to log in.
+//!
+//! Apps that are not a browser (the Android app, scripts) ask the login for
+//! the token itself with `"token": true` and send it back as
+//! `Authorization: Bearer <token>`. It is the same session as the cookie:
+//! same lifetime, ended the same way.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -12,7 +17,7 @@ use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{ConnectInfo, State};
-use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -109,7 +114,7 @@ impl Auth {
 
     /// Whether these request headers carry a live session.
     pub fn is_authed(&self, headers: &HeaderMap) -> bool {
-        self.session_cookie(headers)
+        self.presented_token(headers)
             .is_some_and(|token| self.db.session_is_live(&hash_token(token), now()))
     }
 
@@ -142,6 +147,12 @@ impl Auth {
             self.note_failure();
         }
         right
+    }
+
+    /// The session token a request carries: an `Authorization: Bearer`
+    /// header from an app, else the cookie from a browser.
+    fn presented_token<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        bearer(headers).or_else(|| self.session_cookie(headers))
     }
 
     fn session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -204,19 +215,49 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
         .is_some_and(|(_, origin_host)| origin_host == host)
 }
 
-/// The machine itself, and not through a proxy running on it.
+/// Headers a reverse proxy adds. Which ones depends on its configuration,
+/// so any of them marks a request as relayed.
+const PROXY_HEADERS: [&str; 6] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "forwarded",
+    "via",
+];
+
+/// The machine itself, and not through a proxy running on it. A proxy on
+/// this machine also connects from loopback, and would otherwise let anyone
+/// who reaches it set the first password without the setup code.
 fn is_local(peer: SocketAddr, headers: &HeaderMap) -> bool {
-    peer.ip().is_loopback() && !headers.contains_key("x-forwarded-for")
+    peer.ip().is_loopback() && !PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
+}
+
+/// The token of an `Authorization: Bearer <token>` header. A browser never
+/// adds this header to a request another site makes, so it needs no Origin
+/// check of its own.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn logged_in(auth: &Auth, headers: &HeaderMap) -> Response {
+/// A new session as a cookie, and in the body as well when an app asked for
+/// the token (`want_token`); a browser page never needs to see it.
+fn logged_in(auth: &Auth, headers: &HeaderMap, want_token: bool) -> Response {
     let token = auth.new_session();
     let set = cookie(auth.cookie, &token, SESSION_LIFE.as_secs(), headers);
-    ([(SET_COOKIE, set)], Json(json!({ "ok": true }))).into_response()
+    let body = if want_token {
+        json!({ "ok": true, "token": token, "expires_in": SESSION_LIFE.as_secs() })
+    } else {
+        json!({ "ok": true })
+    };
+    ([(SET_COOKIE, set)], Json(body)).into_response()
 }
 
 // ---- Handlers ------------------------------------------------------------
@@ -240,6 +281,9 @@ pub struct SetupBody {
     password: String,
     #[serde(default)]
     code: String,
+    /// Return the session token in the reply, for an app that is not a browser.
+    #[serde(default)]
+    token: bool,
 }
 
 async fn setup(
@@ -280,7 +324,7 @@ async fn setup(
         );
     }
     match store_password(&auth, body.password).await {
-        Ok(()) => logged_in(&auth, &headers),
+        Ok(()) => logged_in(&auth, &headers, body.token),
         Err(message) => fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("The password was not saved: {message}"),
@@ -291,6 +335,9 @@ async fn setup(
 #[derive(Deserialize)]
 pub struct LoginBody {
     password: String,
+    /// Return the session token in the reply, for an app that is not a browser.
+    #[serde(default)]
+    token: bool,
 }
 
 async fn login(
@@ -311,7 +358,7 @@ async fn login(
         );
     }
     if auth.check(body.password).await {
-        logged_in(&auth, &headers)
+        logged_in(&auth, &headers, body.token)
     } else {
         fail(StatusCode::UNAUTHORIZED, "That password is not right.")
     }
@@ -336,7 +383,7 @@ async fn change_password(
         );
     }
     let Some(token) = auth
-        .session_cookie(&headers)
+        .presented_token(&headers)
         .filter(|_| auth.is_authed(&headers))
     else {
         return fail(StatusCode::UNAUTHORIZED, "Log in first.");
@@ -385,7 +432,7 @@ async fn logout(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
             "This request came from another site.",
         );
     }
-    if let Some(token) = auth.session_cookie(&headers) {
+    if let Some(token) = auth.presented_token(&headers) {
         auth.db.drop_session(&hash_token(token));
     }
     (
@@ -451,6 +498,72 @@ mod tests {
         // The raw token is not what the database holds.
         assert!(!auth.db.session_is_live(&token, now()));
         assert!(auth.db.session_is_live(&hash_token(&token), now()));
+    }
+
+    #[test]
+    fn a_request_a_proxy_relayed_is_not_local() {
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        assert!(is_local(loopback, &HeaderMap::new()));
+        assert!(!is_local(lan, &HeaderMap::new()));
+        // A proxy on this machine, whichever header it happens to add.
+        for name in PROXY_HEADERS {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, "x".parse().unwrap());
+            assert!(!is_local(loopback, &headers), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_bearer_token_is_the_same_session_as_the_cookie() {
+        let auth = auth();
+        let token = auth.new_session();
+        let bearer = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        assert!(auth.is_authed(&bearer(&format!("Bearer {token}"))));
+        assert!(auth.is_authed(&bearer(&format!("bearer  {token}"))));
+        assert!(!auth.is_authed(&bearer("Bearer not-a-session")));
+        assert!(!auth.is_authed(&bearer(&format!("Basic {token}"))));
+        assert!(!auth.is_authed(&bearer("Bearer ")));
+        // A header with a wrong token is not rescued by a good cookie: what
+        // the app sent is what is checked.
+        let mut both = bearer("Bearer not-a-session");
+        both.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE_NAME}={token}")).unwrap(),
+        );
+        assert!(!auth.is_authed(&both));
+        auth.db.drop_session(&hash_token(&token));
+        assert!(!auth.is_authed(&bearer(&format!("Bearer {token}"))));
+    }
+
+    #[test]
+    fn the_token_is_in_the_reply_only_when_asked_for() {
+        let auth = auth();
+        let body = |want: bool| {
+            let reply = logged_in(&auth, &HeaderMap::new(), want);
+            assert!(reply.headers().contains_key(SET_COOKIE));
+            let bytes = futures_body(reply);
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let plain = body(false);
+        assert!(plain.get("token").is_none());
+        let with = body(true);
+        let token = with["token"].as_str().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(auth.db.session_is_live(&hash_token(token), now()));
+    }
+
+    fn futures_body(reply: Response) -> Vec<u8> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(axum::body::to_bytes(reply.into_body(), usize::MAX))
+            .unwrap()
+            .to_vec()
     }
 
     #[test]
