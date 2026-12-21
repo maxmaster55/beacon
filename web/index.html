@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="th-grape">
+<html lang="en" class="th-op">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -7,10 +7,10 @@
 <meta name="description" content="Your home router, managed from the browser.">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<meta name="theme-color" content="#fdf7ff">
+<meta name="theme-color" content="#E9E7E2">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:ital,wght@0,400..700;1,400..700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:ital,wght@0,400..700;1,400..700&family=Roboto+Flex:opsz,wdth,wght@8..144,100..125,400..900&display=swap">
 <link rel="stylesheet" href="beacon.css?v=dev">
 <link rel="modulepreload" href="pkg/beacon_web.js?v=dev">
 <link rel="preload" href="pkg/beacon_web_bg.wasm?v=dev" as="fetch" type="application/wasm" crossorigin>
@@ -19,7 +19,7 @@
   try {
     const saved = localStorage.getItem("beacon-theme");
     const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-    const theme = /^th-(grape|lagoon|tangerine|night)$/.test(saved || "") ? saved : dark ? "th-night" : "th-grape";
+    const theme = /^th-(op|op-night|grape|lagoon|tangerine|night)$/.test(saved || "") ? saved : dark ? "th-op-night" : "th-op";
     document.documentElement.className = theme;
   } catch (e) {}
 </script>
