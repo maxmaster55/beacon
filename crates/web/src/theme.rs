@@ -4,15 +4,17 @@
 use leptos::prelude::*;
 
 /// Class name, label, and the swatch's shape.
-pub const THEMES: [(&str, &str, &str, &str); 4] = [
+pub const THEMES: [(&str, &str, &str, &str); 6] = [
+    ("th-op", "OP", "#2952E8", "18px"),
+    ("th-op-night", "OP Night", "#1A1A18", "10px"),
     ("th-grape", "Grape", "#6a3fc4", "30%"),
     ("th-lagoon", "Lagoon", "#006879", "50%"),
     ("th-tangerine", "Tangerine", "#d2691e", "50% 50% 4px 50%"),
     ("th-night", "Night (dark)", "#3b4a50", "4px 50% 50% 50%"),
 ];
 const KEY: &str = "beacon-theme";
-const LIGHT: &str = "th-grape";
-const DARK: &str = "th-night";
+const LIGHT: &str = "th-op";
+const DARK: &str = "th-op-night";
 
 fn storage() -> Option<web_sys::Storage> {
     window().local_storage().ok().flatten()
@@ -44,6 +46,8 @@ pub fn track() -> RwSignal<String> {
         // The browser's own bars follow the page.
         if let Ok(Some(meta)) = document().query_selector(r#"meta[name="theme-color"]"#) {
             let colour = match name.as_str() {
+                "th-op" => "#E9E7E2",
+                "th-op-night" => "#0D0D0C",
                 "th-lagoon" => "#f4fafb",
                 "th-tangerine" => "#fff8f4",
                 "th-night" => "#0f1416",
