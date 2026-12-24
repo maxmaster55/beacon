@@ -232,6 +232,7 @@ def main():
 
     # The network: provider -- enp1s0 [router] br-lan -- pc, camera.
     provider, pc, camera, laptop, nas, guest = Ns(), Ns(), Ns(), Ns(), Ns(), Ns()
+    docker = Ns()  # a container on Docker's own bridge
     sh("ip", "link", "add", "enp1s0", "type", "veth", "peer", "name", "w0")
     sh("ip", "link", "set", "w0", "netns", provider.pid)
     sh("ip", "addr", "add", "203.0.113.7/24", "dev", "enp1s0")
@@ -263,14 +264,24 @@ def main():
                 ["ip", "addr", "add", "192.168.9.70/24", "dev", "g1"], ["ip", "link", "set", "g1", "up"],
                 ["ip", "route", "add", "default", "via", "192.168.9.1"]]:
         guest.run(*cmd)
+    # Docker's bridge, with a container on it that publishes a port.
+    sh("ip", "link", "add", "docker0", "type", "bridge")
+    sh("ip", "addr", "add", "172.17.0.1/16", "dev", "docker0")
+    sh("ip", "link", "add", "d0", "type", "veth", "peer", "name", "d1")
+    sh("ip", "link", "set", "d1", "netns", docker.pid)
+    sh("ip", "link", "set", "d0", "master", "docker0", "up")
+    for cmd in [["ip", "link", "set", "lo", "up"], ["ip", "addr", "add", "172.17.0.2/16", "dev", "d1"],
+                ["ip", "link", "set", "d1", "up"], ["ip", "route", "add", "default", "via", "172.17.0.1"]]:
+        docker.run(*cmd)
     # The router's own IPv6 address at home, and one for a device.
     sh("ip", "-6", "addr", "add", "fd00:1::1/64", "dev", "br-lan", "nodad")
     laptop.run("ip", "-6", "addr", "add", "fd00:1::30/64", "dev", "l1", "nodad")
-    for dev in ["lo", "enp1s0", "br-lan", "br-guest", "wg0"]:
+    for dev in ["lo", "enp1s0", "br-lan", "br-guest", "wg0", "docker0"]:
         sh("ip", "link", "set", dev, "up")
     open("/proc/sys/net/ipv4/ip_forward", "w").write("1")
 
     servers = [provider.spawn(sys.executable, "-c", SERVER, "9000"), provider.spawn(sys.executable, "-c", SERVER, "23"),
+               docker.spawn(sys.executable, "-c", SERVER, "9000"),
                pc.spawn(sys.executable, "-c", SERVER, "9000"), pc.spawn(sys.executable, "-c", SERVER, "22"),
                provider.spawn(sys.executable, "-c", FLOW, "9100"), pc.spawn(sys.executable, "-c", FLOW, "9100"),
                subprocess.Popen([sys.executable, "-c", FLOW, "9101"], stdout=subprocess.PIPE, text=True),
@@ -297,6 +308,22 @@ def main():
     seen = connect(provider, "203.0.113.7", 8096)
     check("a forwarded port reaches the device behind it", seen == "203.0.113.1", str(seen))
     check("a port that is not forwarded is closed", connect(provider, "203.0.113.7", 22) is None)
+    # What Docker publishes: its own table translates the port to a container
+    # on docker0. Neither the internet nor a guest may get through it; home
+    # devices still do.
+    docker_nat = os.path.join(work, "docker-nat.nft")
+    open(docker_nat, "w").write("""table ip dockerlike {
+        chain prerouting { type nat hook prerouting priority dstnat; policy accept;
+            ip daddr { 203.0.113.7, 192.168.1.1, 192.168.9.1 } tcp dport 8200 dnat to 172.17.0.2:9000
+        }
+    }
+""")
+    sh(NFT, "-f", docker_nat)
+    check("a port Docker publishes is closed to the internet", connect(provider, "203.0.113.7", 8200) is None)
+    check("a port Docker publishes is closed to guests", connect(guest, "192.168.9.1", 8200) is None)
+    seen = connect(laptop, "192.168.1.1", 8200)
+    check("a port Docker publishes is open to the home network", seen == "192.168.1.30", str(seen))
+    sh(NFT, "delete", "table", "ip", "dockerlike")
     ping = provider.run("ping", "-n", "-c", "1", "-W", "1", "203.0.113.7")
     check("the router does not answer pings from the internet", ping.returncode != 0)
     ping = pc.run("ping", "-n", "-c", "1", "-W", "1", "203.0.113.1")
@@ -419,7 +446,7 @@ def main():
 
     for server in servers:
         server.kill()
-    for ns in (provider, pc, camera, laptop, nas, guest):
+    for ns in (provider, pc, camera, laptop, nas, guest, docker):
         ns.proc.kill()
     shutil.rmtree(work, ignore_errors=True)
     failed = results.count(False)

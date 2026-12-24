@@ -46,8 +46,8 @@ pub struct Rendered {
     pub networkd: Vec<(String, String)>,
     pub dnsmasq: String,
     pub hostapd: Option<String>,
-    /// Arguments for pppd, when the provider wants PPPoE.
-    pub pppd: Option<Vec<String>>,
+    /// pppd's options file, when the provider wants PPPoE.
+    pub pppd: Option<String>,
     /// `tc` argument lists, run in order. Failures of `del` are expected.
     pub tc: Vec<Vec<String>>,
 }
@@ -137,6 +137,16 @@ pub fn all(config: &Config, run: &Path) -> Rendered {
 
 // ---- nftables ---------------------------------------------------------------
 
+/// A name as an nftables comment, which may be 128 bytes long. Names are
+/// limited in letters, and a letter can take four bytes.
+fn comment(name: &str) -> &str {
+    let mut end = name.len().min(120);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 fn user_rule(config: &Config, rule: &Rule) -> Option<String> {
     let mut line = String::new();
     if let Some(dev) = zone_dev(config, rule.from) {
@@ -167,7 +177,7 @@ fn user_rule(config: &Config, rule: &Rule) -> Option<String> {
         Action::Drop => "drop",
         Action::Reject => "reject",
     };
-    write!(line, "{verdict} comment \"{}\"", rule.name).unwrap();
+    write!(line, "{verdict} comment \"{}\"", comment(&rule.name)).unwrap();
     Some(line)
 }
 
@@ -325,7 +335,23 @@ pub fn nftables(config: &Config) -> String {
         }
     }
     out.push_str("\t\tct state established,related accept\n\t\tct state invalid drop\n");
-    out.push_str("\t\tct status dnat accept\n");
+    // Only what the user's own port forwards send on is let in from the
+    // internet. A broad "was translated" rule would also let in whatever
+    // Docker publishes, for guests and for the internet. From the home
+    // network and the VPN everything is accepted below.
+    for forward in config.firewall.forwards.iter().filter(|f| f.enabled) {
+        for proto in protos(forward.proto) {
+            writeln!(
+                out,
+                "\t\tiifname \"{wan}\" ip daddr {} {} dport {} ct status dnat accept comment \"{}\"",
+                forward.to,
+                proto_word(*proto),
+                forward.to_port,
+                comment(&forward.name)
+            )
+            .unwrap();
+        }
+    }
     writeln!(out, "\t\tiifname \"{LAN_BRIDGE}\" accept").unwrap();
     if vpn {
         writeln!(out, "\t\tiifname \"{VPN_IFACE}\" accept").unwrap();
@@ -363,7 +389,7 @@ pub fn nftables(config: &Config) -> String {
                 forward.port,
                 forward.to,
                 forward.to_port,
-                forward.name
+                comment(&forward.name)
             )
             .unwrap();
         }
@@ -759,6 +785,10 @@ pub fn networkd(config: &Config) -> Vec<(String, String)> {
     } else if wan.ipv6 && wan.mode != WanMode::Pppoe {
         // Share the provider's IPv6 prefix with the house.
         unit.push_str("IPv6SendRA=yes\nDHCPPrefixDelegation=yes\n");
+        // Without this it also passes on the provider's DNS servers, and
+        // devices that use those get around the blocking. They have the
+        // router for DNS from their IPv4 address.
+        unit.push_str("\n[IPv6SendRA]\nEmitDNS=no\n");
     }
     for route in config
         .routes
@@ -836,11 +866,16 @@ fn pool(out: &mut String, tag: &str, net: Net, start: &str, end: &str, hours: u3
     writeln!(out, "dhcp-option=tag:{tag},option:dns-server,{}", net.addr).unwrap();
 }
 
-/// Addresses 100 to 200 of a /24, for the guest network.
+/// Addresses 100 to 200 of a /24, for the guest network, or 2 to 99 when
+/// the router itself is among those.
 fn guest_pool(net: Net) -> (String, String) {
     let base = u32::from(net.base());
     let at = |host: u32| std::net::Ipv4Addr::from(base + host).to_string();
-    (at(100), at(200))
+    if (100..=200).contains(&(u32::from(net.addr) - base)) {
+        (at(2), at(99))
+    } else {
+        (at(100), at(200))
+    }
 }
 
 pub fn dnsmasq(config: &Config, run: &Path) -> String {
@@ -880,6 +915,13 @@ pub fn dnsmasq(config: &Config, run: &Path) -> String {
     }
     if config.dns.block_ads || config.dns.block_adult || !config.dns.lists.is_empty() {
         writeln!(out, "conf-file={}", run.join("blocklist.conf").display()).unwrap();
+    }
+    // A blocked name takes everything under it along. An allowed one under
+    // it is asked for as usual: the more exact setting wins.
+    for name in &config.dns.allow {
+        if !config.dns.deny.contains(name) {
+            writeln!(out, "server=/{name}/#").unwrap();
+        }
     }
     writeln!(
         out,
@@ -1017,16 +1059,24 @@ pub fn hostapd(config: &Config) -> String {
 
 // ---- pppd and tc ------------------------------------------------------------
 
-pub fn pppd(config: &Config) -> Vec<String> {
+/// One word in a pppd options file.
+fn ppp_word(word: &str) -> String {
+    format!("\"{}\"", word.replace('\\', "\\\\"))
+}
+
+pub fn pppd(config: &Config) -> String {
     let wan = &config.wan;
-    let mut args: Vec<String> = [
+    // "nic-" says it is a port, whatever it is called.
+    let nic = format!("nic-{}", wan.iface);
+    let (user, password) = (ppp_word(&wan.username), ppp_word(&wan.password));
+    let mut args: Vec<&str> = vec![
         "plugin",
         "pppoe.so",
-        &wan.iface,
+        &nic,
         "user",
-        &wan.username,
+        &user,
         "password",
-        &wan.password,
+        &password,
         "ifname",
         PPP_IFACE,
         "noauth",
@@ -1041,17 +1091,14 @@ pub fn pppd(config: &Config) -> Vec<String> {
         "10",
         "lcp-echo-failure",
         "3",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    ];
     // PPPoE takes 8 bytes of every packet.
     let mtu = wan.mtu.min(1492).to_string();
-    args.extend(["mtu".to_owned(), mtu.clone(), "mru".to_owned(), mtu]);
+    args.extend(["mtu", &mtu, "mru", &mtu]);
     if wan.ipv6 {
-        args.push("+ipv6".to_owned());
+        args.push("+ipv6");
     }
-    args
+    format!("{HEADER}{}\n", args.join("\n"))
 }
 
 pub fn tc(config: &Config) -> Vec<Vec<String>> {
@@ -1401,11 +1448,73 @@ mod tests {
         let text = nftables(&config);
         assert!(text.contains("oifname \"ppp0\" masquerade"));
         assert!(text.contains("maxseg size set rt mtu"));
-        let args = pppd(&config);
-        assert!(args.windows(2).any(|w| w == ["user", "user@isp"]));
-        assert!(args.windows(2).any(|w| w == ["mtu", "1492"]));
+        let options = pppd(&config);
+        assert!(options.contains("\nuser\n\"user@isp\"\n"));
+        assert!(options.contains("\nmtu\n1492\n"));
+        config.wan.password = "a\\b c".into();
+        assert!(pppd(&config).contains("\npassword\n\"a\\\\b c\"\n"));
         let units = networkd(&config);
         assert!(units[0].1.contains("LinkLocalAddressing=no") && !units[0].1.contains("DHCP="));
+    }
+
+    #[test]
+    fn neither_guests_nor_the_internet_reach_what_docker_publishes() {
+        let mut config = full();
+        config.firewall.forwards.clear();
+        let text = nftables(&config);
+        // Nothing says that anything translated is let in.
+        assert!(!text.contains("ct status dnat accept"));
+        config.firewall.forwards.push(Forward {
+            id: 1,
+            name: "Web".into(),
+            proto: Proto::Tcp,
+            port: 8080,
+            to: "192.168.9.20".into(),
+            to_port: 80,
+            enabled: true,
+        });
+        let text = nftables(&config);
+        // Only the user's own forward, from the internet side.
+        assert_eq!(text.matches("ct status dnat accept").count(), 1);
+        assert!(text.contains(
+            "iifname \"enp1s0\" ip daddr 192.168.9.20 tcp dport 80 ct status dnat accept"
+        ));
+        // It comes before the internet side is dropped, and the home
+        // network is still let through.
+        let forward = &text[text.find("chain forward").unwrap()..];
+        let accepted = forward.find("ct status dnat accept").unwrap();
+        assert!(accepted < forward.find("iifname \"enp1s0\" counter name wan_dropped drop").unwrap());
+        assert!(forward.contains("iifname \"br-lan\" accept"));
+    }
+
+    #[test]
+    fn a_long_name_fits_in_a_comment() {
+        let mut config = full();
+        config.firewall.rules[0].name = "\u{1f600}".repeat(60);
+        let text = nftables(&config);
+        assert!(text.contains(&format!("comment \"{}\"", "\u{1f600}".repeat(30))));
+        assert_eq!(comment("Jellyfin"), "Jellyfin");
+    }
+
+    #[test]
+    fn blocking_holds_over_ipv6_and_allowed_names_get_through() {
+        let mut config = full();
+        config.wan.ipv6 = true;
+        let units = networkd(&config);
+        let lan = &units.iter().find(|(n, _)| n == "10-beacon-lan.network").unwrap().1;
+        assert!(lan.contains("[IPv6SendRA]\nEmitDNS=no"));
+        config.dns.deny = vec!["example.com".into(), "both.example".into()];
+        config.dns.allow = vec!["ok.example.com".into(), "both.example".into()];
+        let text = dnsmasq(&config, Path::new("/run/beacon"));
+        assert!(text.contains("\nserver=/ok.example.com/#\n"));
+        assert!(!text.contains("server=/both.example/"));
+    }
+
+    #[test]
+    fn guests_never_get_the_routers_own_address() {
+        let pool = |addr: [u8; 4]| guest_pool(Net::new(addr.into(), 24));
+        assert_eq!(pool([192, 168, 9, 1]).0, "192.168.9.100");
+        assert_eq!(pool([192, 168, 9, 150]), ("192.168.9.2".into(), "192.168.9.99".into()));
     }
 
     #[test]
