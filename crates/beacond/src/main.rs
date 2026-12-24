@@ -74,6 +74,8 @@ pub struct Shared {
     pub run: PathBuf,
     /// Optional file kept in sync with confirmed UI/headless settings.
     pub config_file: Option<PathBuf>,
+    /// The last copy of each blocklist, kept over a restart.
+    pub lists: PathBuf,
 }
 
 impl Shared {
@@ -190,6 +192,9 @@ fn render_to(
     ];
     if let Some(text) = rendered.hostapd {
         files.push(("hostapd.conf".to_owned(), text));
+    }
+    if let Some(text) = rendered.pppd {
+        files.push(("pppd.conf".to_owned(), text));
     }
     files.extend(rendered.networkd);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -330,6 +335,7 @@ async fn main() {
         lists_changed: tokio::sync::Notify::new(),
         run,
         config_file: config_path,
+        lists: data.join("lists"),
     });
 
     // Register before announcing an apply, so a fast headless confirmation
