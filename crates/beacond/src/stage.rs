@@ -31,6 +31,11 @@ pub struct Stage {
     pub draft: Config,
     pending: Option<Pending>,
     generation: u64,
+    /// Why what is applied is not on the system, when it could not be put
+    /// there.
+    pub trouble: Option<String>,
+    /// Whether further tries at putting it there are under way.
+    retrying: bool,
 }
 
 /// How long an applied change waits to be kept.
@@ -70,6 +75,8 @@ impl Stage {
             draft,
             pending: None,
             generation: 0,
+            trouble: None,
+            retrying: false,
         }
     }
 
@@ -163,10 +170,54 @@ pub async fn reapply(shared: &Arc<Shared>) {
     let _guard = shared.applying.lock().await;
     // Read under the lock, so a change applied meanwhile is not undone.
     let config = shared.stage.lock().unwrap().applied.clone();
-    match apply_system(shared, &config).await {
-        Ok(_) => {}
-        Err(message) => beacon_kit::log!("the applied settings were not put on the system: {message}"),
+    let result = apply_system(shared, &config).await.map(drop);
+    if let Err(message) = &result {
+        beacon_kit::log!("the applied settings were not put on the system: {message}");
     }
+    settle(shared, result);
+}
+
+/// Seconds between further tries at putting on what should be on already. A
+/// try makes the ports take up their settings again, so there is no end to
+/// how much good it does, but one to how often.
+const TRIES: [u64; 4] = [5, 15, 60, 300];
+
+/// Records whether what is applied is on the system. If it is not, that is
+/// an alert, and it is tried a few more times: at boot, a network card or
+/// systemd-networkd can come up after Beacon.
+fn settle(shared: &Arc<Shared>, result: Result<(), String>) {
+    let failed = result.is_err();
+    {
+        let mut stage = shared.stage.lock().unwrap();
+        stage.trouble = result.err();
+        if !failed || stage.retrying || !shared.system.can_apply() {
+            return;
+        }
+        stage.retrying = true;
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        for wait in TRIES {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let _guard = shared.applying.lock().await;
+            let config = {
+                let stage = shared.stage.lock().unwrap();
+                if stage.trouble.is_none() {
+                    break;
+                }
+                stage.applied.clone()
+            };
+            let result = apply_system(&shared, &config).await.map(drop);
+            let done = result.is_ok();
+            shared.stage.lock().unwrap().trouble = result.err();
+            if done {
+                shared.emit("The settings are on the router now.");
+                broadcast(&shared);
+                break;
+            }
+        }
+        shared.stage.lock().unwrap().retrying = false;
+    });
 }
 
 /// The devices any settings name: applied, waiting to be kept, or in the
@@ -200,11 +251,15 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
     };
     if let Err(message) = apply_system(shared, &draft).await {
         // Whatever half-happened, put the earlier settings back.
-        let _ = apply_system(shared, &previous).await;
-        return Err(format!(
-            "That could not be applied, so the earlier settings are still in place. {message}"
-        ));
+        let restored = apply_system(shared, &previous).await.map(drop);
+        let but = match &restored {
+            Ok(()) => "That could not be applied, so the earlier settings are still in place.",
+            Err(_) => "That could not be applied, and neither could the earlier settings. Beacon tries those again.",
+        };
+        settle(shared, restored);
+        return Err(format!("{but} {message}"));
     }
+    settle(shared, Ok(()));
     let wait = confirm_time();
     let generation = {
         let mut stage = shared.stage.lock().unwrap();
@@ -285,13 +340,13 @@ async fn go_back(shared: &Arc<Shared>, why: &str, only: Option<u64>) -> Result<(
         stage.applied = pending.previous.clone();
         pending.previous
     };
-    let result = apply_system(shared, &previous).await;
+    let result = apply_system(shared, &previous).await.map(drop);
+    settle(shared, result.clone());
     if let Some(path) = &shared.config_file {
         crate::config_file::write(path, &previous)?;
     }
     shared.emit(why);
     broadcast(shared);
     result
-        .map(drop)
         .map_err(|message| format!("Going back failed: {message}"))
 }

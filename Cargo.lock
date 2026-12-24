@@ -256,6 +256,7 @@ dependencies = [
  "beacon-proto",
  "chrono",
  "hmac",
+ "libc",
  "qrcode",
  "rand_core 0.6.4",
  "rusqlite",

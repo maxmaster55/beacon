@@ -44,13 +44,22 @@ pub struct Auth {
     /// console. Not needed from the machine itself.
     setup_code: String,
     failures: Mutex<(u32, Instant)>,
+    /// Held while a password is checked. Guesses sent at the same moment
+    /// would otherwise all pass the lockout before the first one failed,
+    /// and each Argon2 check takes 19 MB.
+    checking: tokio::sync::Mutex<()>,
 }
 
-fn hash_token(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
+/// The SHA-256 of `bytes`, as lower-case hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn hash_token(token: &str) -> String {
+    sha256_hex(token.as_bytes())
 }
 
 impl Auth {
@@ -60,6 +69,7 @@ impl Auth {
             cookie,
             setup_code: format!("{:06}", OsRng.next_u32() % 1_000_000),
             failures: Mutex::new((0, Instant::now())),
+            checking: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -135,8 +145,16 @@ impl Auth {
     }
 
     /// Checks a password off the async threads (Argon2 is slow on purpose),
-    /// counting failures toward the lockout.
-    async fn check(self: &Arc<Self>, password: String) -> bool {
+    /// one at a time, counting failures toward the lockout. Says whether the
+    /// password is right, or gives the refusal while logins are locked.
+    async fn check(self: &Arc<Self>, password: String) -> Result<bool, Response> {
+        let _turn = self.checking.lock().await;
+        if let Some(seconds) = self.locked_for() {
+            return Err(fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Too many wrong passwords. Try again in {seconds} seconds."),
+            ));
+        }
         let auth = self.clone();
         let right = tokio::task::spawn_blocking(move || auth.verify(&password))
             .await
@@ -146,7 +164,7 @@ impl Auth {
         } else {
             self.note_failure();
         }
-        right
+        Ok(right)
     }
 
     /// The session token a request carries: an `Authorization: Bearer`
@@ -357,10 +375,10 @@ async fn login(
             format!("Too many wrong passwords. Try again in {seconds} seconds."),
         );
     }
-    if auth.check(body.password).await {
-        logged_in(&auth, &headers, body.token)
-    } else {
-        fail(StatusCode::UNAUTHORIZED, "That password is not right.")
+    match auth.check(body.password).await {
+        Ok(true) => logged_in(&auth, &headers, body.token),
+        Ok(false) => fail(StatusCode::UNAUTHORIZED, "That password is not right."),
+        Err(refusal) => refusal,
     }
 }
 
@@ -400,11 +418,15 @@ async fn change_password(
             format!("Use at least {MIN_PASSWORD} characters."),
         );
     }
-    if !auth.check(body.current).await {
-        return fail(
-            StatusCode::UNAUTHORIZED,
-            "The current password is not right.",
-        );
+    match auth.check(body.current).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                "The current password is not right.",
+            );
+        }
+        Err(refusal) => return refusal,
     }
     match store_password(&auth, body.new).await {
         Ok(()) => {
@@ -564,6 +586,23 @@ mod tests {
             .block_on(axum::body::to_bytes(reply.into_body(), usize::MAX))
             .unwrap()
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn guesses_sent_together_do_not_outrun_the_lockout() {
+        let auth = Arc::new(auth());
+        auth.set_password("the right one").unwrap();
+        let guesses: Vec<_> = (0..12)
+            .map(|i| {
+                let auth = auth.clone();
+                tokio::spawn(async move { auth.check(format!("guess {i}")).await.is_ok() })
+            })
+            .collect();
+        let mut checked = 0;
+        for guess in guesses {
+            checked += u32::from(guess.await.unwrap());
+        }
+        assert_eq!(checked, MAX_FAILURES, "the rest are refused unchecked");
     }
 
     #[test]
