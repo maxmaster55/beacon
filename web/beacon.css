@@ -5,18 +5,10 @@
 
 /* ---- Tokens ------------------------------------------------------------ */
 
-.th-op{--bg:#E9E7E2;--s1:#F7F6F3;--s2:#DAD7D0;--s3:#CFCAC0;--card:#F7F6F3;--edge:#DDD9D0;--ink:#121212;--mut:#3E3B36;--faint:#5B5852;--p:#2952E8;--onp:#F5F7FF;--pc:#14161D;--onpc:#7FA0FF;--a1:#FF5A1F;--ona1:#121212;--a2:#141412;--ona2:#F3EFE7;--a3:#FFC93C;--ona3:#121212;--ok:#D3F0E1;--onok:#0B4F31;--warnbg:#FFC93C;--onwarn:#121212;--dangerbg:#FFDAD3;--ondanger:#8C1D00;--info:#DDE4FF;--oninfo:#0B1F66;--hero:#141412;--onhero:#F3EFE7;--hero-mut:#A8A39A;--bad:#B3261E;--badc:#FFDAD3;--onbadc:#8C1D00;--shadow:0 1px 2px rgba(0,0,0,.14),0 10px 28px rgba(0,0,0,.2);color-scheme:light}
-.th-op-night{--bg:#0D0D0C;--s1:#1A1A18;--s2:#262522;--s3:#3A3935;--card:#1A1A18;--edge:#2B2A27;--ink:#F1EDE6;--mut:#C9C4BA;--faint:#9C978E;--p:#7C9CFF;--onp:#0B1226;--pc:#1F2330;--onpc:#8DA9FF;--a1:#FF6B35;--ona1:#121212;--a2:#F1EDE6;--ona2:#121212;--a3:#FFC93C;--ona3:#121212;--ok:#12392A;--onok:#B4E8CD;--warnbg:#574500;--onwarn:#FFE08A;--dangerbg:#59252A;--ondanger:#FFDAD6;--info:#1F2A4D;--oninfo:#DDE4FF;--hero:#060605;--onhero:#F1EDE6;--hero-mut:#A8A39A;--bad:#F2B8B5;--badc:#59252A;--onbadc:#FFDAD6;--shadow:0 1px 2px rgba(0,0,0,.4),0 10px 28px rgba(0,0,0,.5);color-scheme:dark}
-.th-lagoon{--bg:#f4fafb;--s1:#e6f0f2;--s2:#d5e4e8;--ink:#171c1e;--mut:#3f484b;--p:#006879;--onp:#ffffff;--pc:#a9edff;--onpc:#001f26;--a1:#ffd9e2;--ona1:#3e001d;--a2:#dfe0ff;--ona2:#1a1c4b;--a3:#ffe08a;--ona3:#241a00}
-.th-grape{--bg:#fdf7ff;--s1:#f1e8f7;--s2:#e4d9ee;--ink:#1d1a22;--mut:#4a4458;--p:#6a3fc4;--onp:#ffffff;--pc:#e6d9ff;--onpc:#21005d;--a1:#ffd8e9;--ona1:#3b0025;--a2:#c8f0dc;--ona2:#002114;--a3:#ffe08a;--ona3:#241a00}
-.th-tangerine{--bg:#fff8f4;--s1:#fbeade;--s2:#f3dccb;--ink:#221a14;--mut:#52443a;--p:#a04100;--onp:#ffffff;--pc:#ffdbc8;--onpc:#341100;--a1:#d5e8ff;--ona1:#001d35;--a2:#e3e9a8;--ona2:#1b1d00;--a3:#ffd9e2;--ona3:#3e001d}
-.th-night{--bg:#0f1416;--s1:#1b2224;--s2:#283135;--ink:#dee3e5;--mut:#bfc8cb;--p:#86d2e8;--onp:#003641;--pc:#004e5d;--onpc:#a9edff;--a1:#63243c;--ona1:#ffd9e2;--a2:#31346b;--ona2:#dfe0ff;--a3:#574500;--ona3:#ffe08a;color-scheme:dark}
-.th-lagoon,.th-grape,.th-tangerine{--bad:#b3261e;--badc:#f9dedc;--onbadc:#410e0b;--shadow:0 1px 2px rgba(0,0,0,.14),0 10px 28px rgba(0,0,0,.2)}
-.th-night{--bad:#f2b8b5;--badc:#8c1d18;--onbadc:#f9dedc;--shadow:0 1px 2px rgba(0,0,0,.4),0 10px 28px rgba(0,0,0,.5)}
-
 /* Design-system tokens (Doop canvas ChYT58x6F7): semantic tones, hairlines,
-   radius, spacing, type and weight scales. Light values are shared; Night
-   overrides the ones that must darken. */
+   radius, spacing, type and weight scales. These are the
+   defaults: keep them above the themes. `:root` weighs the same as a theme's
+   class, so whichever comes last wins. */
 :root{
   --card:#ffffff;--faint:#5b666b;--edge:#e2ecef;--s3:#c4d6db;
   --ok:#d8f3e6;--onok:#0e5a38;--warnbg:#ffe08a;--onwarn:#241a00;
@@ -26,11 +18,23 @@
   --t-2xs:10.5px;--t-xs:12px;--t-s:13.5px;--t-m:15px;--t-l:17px;--t-xl:22px;--t-2xl:30px;--t-3xl:40px;
   --w-r:400;--w-m:500;--w-s:600;--w-b:700;
 }
+
+.th-op{--bg:#E9E7E2;--s1:#F7F6F3;--s2:#DAD7D0;--s3:#CFCAC0;--card:#F7F6F3;--edge:#DDD9D0;--ink:#121212;--mut:#3E3B36;--faint:#5B5852;--p:#2952E8;--onp:#F5F7FF;--pc:#14161D;--onpc:#7FA0FF;--a1:#FF5A1F;--ona1:#121212;--a2:#141412;--ona2:#F3EFE7;--a3:#FFC93C;--ona3:#121212;--ok:#D3F0E1;--onok:#0B4F31;--warnbg:#FFC93C;--onwarn:#121212;--dangerbg:#FFDAD3;--ondanger:#8C1D00;--info:#DDE4FF;--oninfo:#0B1F66;--hero:#141412;--onhero:#F3EFE7;--hero-mut:#A8A39A;--bad:#B3261E;--badc:#FFDAD3;--onbadc:#8C1D00;--shadow:0 1px 2px rgba(0,0,0,.14),0 10px 28px rgba(0,0,0,.2);color-scheme:light}
+.th-op-night{--bg:#0D0D0C;--s1:#1A1A18;--s2:#262522;--s3:#3A3935;--card:#1A1A18;--edge:#2B2A27;--ink:#F1EDE6;--mut:#C9C4BA;--faint:#9C978E;--p:#7C9CFF;--onp:#0B1226;--pc:#1F2330;--onpc:#8DA9FF;--a1:#FF6B35;--ona1:#121212;--a2:#F1EDE6;--ona2:#121212;--a3:#FFC93C;--ona3:#121212;--ok:#12392A;--onok:#B4E8CD;--warnbg:#574500;--onwarn:#FFE08A;--dangerbg:#59252A;--ondanger:#FFDAD6;--info:#1F2A4D;--oninfo:#DDE4FF;--hero:#060605;--onhero:#F1EDE6;--hero-mut:#A8A39A;--bad:#F2B8B5;--badc:#59252A;--onbadc:#FFDAD6;--shadow:0 1px 2px rgba(0,0,0,.4),0 10px 28px rgba(0,0,0,.5);color-scheme:dark}
+.th-lagoon{--bg:#f4fafb;--s1:#e6f0f2;--s2:#d5e4e8;--ink:#171c1e;--mut:#3f484b;--p:#006879;--onp:#ffffff;--pc:#a9edff;--onpc:#001f26;--a1:#ffd9e2;--ona1:#3e001d;--a2:#dfe0ff;--ona2:#1a1c4b;--a3:#ffe08a;--ona3:#241a00}
+.th-grape{--bg:#fdf7ff;--s1:#f1e8f7;--s2:#e4d9ee;--ink:#1d1a22;--mut:#4a4458;--p:#6a3fc4;--onp:#ffffff;--pc:#e6d9ff;--onpc:#21005d;--a1:#ffd8e9;--ona1:#3b0025;--a2:#c8f0dc;--ona2:#002114;--a3:#ffe08a;--ona3:#241a00}
+.th-tangerine{--bg:#fff8f4;--s1:#fbeade;--s2:#f3dccb;--ink:#221a14;--mut:#52443a;--p:#a04100;--onp:#ffffff;--pc:#ffdbc8;--onpc:#341100;--a1:#d5e8ff;--ona1:#001d35;--a2:#e3e9a8;--ona2:#1b1d00;--a3:#ffd9e2;--ona3:#3e001d}
+.th-night{--bg:#0f1416;--s1:#1b2224;--s2:#283135;--ink:#dee3e5;--mut:#bfc8cb;--p:#86d2e8;--onp:#003641;--pc:#004e5d;--onpc:#a9edff;--a1:#63243c;--ona1:#ffd9e2;--a2:#31346b;--ona2:#dfe0ff;--a3:#574500;--ona3:#ffe08a;color-scheme:dark}
+.th-lagoon,.th-grape,.th-tangerine{--bad:#b3261e;--badc:#f9dedc;--onbadc:#410e0b;--shadow:0 1px 2px rgba(0,0,0,.14),0 10px 28px rgba(0,0,0,.2)}
+.th-night{--bad:#f2b8b5;--badc:#8c1d18;--onbadc:#f9dedc;--shadow:0 1px 2px rgba(0,0,0,.4),0 10px 28px rgba(0,0,0,.5)}
+
 .th-night{
   --card:#1b2224;--faint:#9fb3b9;--edge:#2a3a3e;--s3:#34474c;
   --ok:#12392a;--onok:#b4e8cd;--warnbg:#574500;--onwarn:#ffe08a;
   --dangerbg:#59252a;--ondanger:#ffdad6;--info:#1f3346;--oninfo:#d0e4ff;
 }
+/* On dark cards a hairline is too faint to show where to type. */
+.th-op-night,.th-night{--field-edge:var(--faint)}
 /* OP theme chassis refinements (Cobalt primary on shared OP chassis) */
 .th-op,.th-op-night{--r-m:16px;--r-l:28px;--r-xl:44px;--t-2xl:30px;--t-3xl:52px}
 .th-op body,.th-op-night body{font-family:"Roboto Flex","Inter",system-ui,sans-serif}
@@ -162,6 +166,7 @@ main{flex:1;min-width:0;padding:24px 32px 120px 12px;display:flex;flex-direction
 .chip{height:32px;padding:0 14px;border-radius:16px;border:1px solid var(--s3);background:var(--card);color:var(--mut);font-weight:var(--w-s);font-size:var(--t-xs);display:flex;align-items:center;gap:10px;font-variant-numeric:tabular-nums}
 .chip.solid{background:var(--p);border-color:var(--p);color:var(--onp);padding-left:10px}
 .live{flex:none;width:14px;height:14px;background:var(--p);animation:shapes 3.6s cubic-bezier(.6,0,.3,1) infinite}
+.chip.solid .live{background:var(--onp)}
 .offline .live{animation:none;border-radius:50%;opacity:.4}
 #headline{transition:opacity .2s ease}
 #status{font-size:var(--t-l);line-height:1.45;font-weight:var(--w-m);max-width:34em;text-wrap:pretty}
@@ -312,7 +317,7 @@ dl.facts dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .form.wide .field{flex:1 1 200px;min-width:0}
 .field{display:flex;flex-direction:column;gap:6px;font-weight:var(--w-s);font-size:var(--t-xs);color:var(--mut)}
 .field-label{display:block}
-.field input,.field select,.field textarea{width:100%;height:38px;border-radius:var(--r-l);border:0;background:var(--card);box-shadow:inset 0 0 0 1.5px var(--edge);color:var(--ink);padding:0 14px;font:inherit;font-size:var(--t-s);font-weight:var(--w-m);font-variant-numeric:tabular-nums;transition:box-shadow .15s ease}
+.field input,.field select,.field textarea{width:100%;height:38px;border-radius:var(--r-l);border:0;background:var(--card);box-shadow:inset 0 0 0 1.5px var(--field-edge,var(--edge));color:var(--ink);padding:0 14px;font:inherit;font-size:var(--t-s);font-weight:var(--w-m);font-variant-numeric:tabular-nums;transition:box-shadow .15s ease}
 .field input::placeholder,.field textarea::placeholder{color:var(--faint)}
 .field input:focus,.field select:focus,.field textarea:focus{outline:none;box-shadow:inset 0 0 0 2px var(--p)}
 .field textarea{height:auto;min-height:220px;padding:12px 16px;resize:vertical;font:13px/1.5 var(--mono)}
