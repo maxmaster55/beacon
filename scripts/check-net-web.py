@@ -548,6 +548,28 @@ PROBE = r"""
     const dark = getComputedStyle(document.body).backgroundColor;
     await rep("the night theme is dark", document.documentElement.classList.contains("th-night") && dark === "rgb(15, 20, 22)", dark);
     await rep("the choice is remembered", localStorage.getItem("beacon-theme") === "th-night");
+    // Every theme's own card colour has to win over the shared defaults.
+    const probe = document.createElement("i");
+    document.body.append(probe);
+    const light = (token) => {
+      probe.style.cssText = `transition:none;color:var(${token})`;
+      const [r, g, b] = getComputedStyle(probe).color.match(/[\d.]+/g).map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const themes = [...$$(".theme")];
+    const weak = themes.length ? [] : ["no theme buttons"];
+    for (const button of themes) {
+      button.click();
+      await wait(100);
+      if (!document.documentElement.classList.contains(button.dataset.theme)) weak.push(`${button.dataset.theme} was not applied`);
+      for (const text of ["--ink", "--mut", "--faint"]) {
+        const [a, b] = [light(text), light("--card")];
+        const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        if (contrast < 4.5) weak.push(`${button.dataset.theme} ${text} ${contrast.toFixed(2)}`);
+      }
+    }
+    probe.remove();
+    await rep("text is readable on cards in every theme", weak.length === 0, weak.join("; "));
     await go("activity");
     await rep("activity lists what happened", $$("#events .event").length >= 4 && /kept/.test($("#events").textContent), $("#events").textContent.slice(0, 200));
     await go("overview");
