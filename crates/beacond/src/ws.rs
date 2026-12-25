@@ -10,7 +10,7 @@ use axum::response::Response;
 use beacon_proto::net::{ClientMsg, ServerMsg, VERSION};
 use tokio::sync::broadcast;
 
-use crate::{ops, stage, Shared, EVENT_BACKLOG, NOTIFY_KEY};
+use crate::{ops, stage, update, Shared, EVENT_BACKLOG, NOTIFY_KEY};
 
 pub async fn upgrade(
     ws: WebSocketUpgrade,
@@ -52,6 +52,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
             jobs: shared.jobs.snapshot(),
             notify_url: shared.db.get(NOTIFY_KEY).unwrap_or_default(),
             tools: shared.system.tools(),
+            beacon: update::current().to_owned(),
         },
         ServerMsg::Snapshot(snapshots.borrow_and_update().clone()),
         stage::message(&shared),

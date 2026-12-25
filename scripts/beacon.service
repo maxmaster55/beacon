@@ -1,0 +1,25 @@
+# Beacon, as scripts/install.sh installs it. The installer writes this file
+# to /etc/systemd/system/, changing the port when it was given --port.
+[Unit]
+Description=Beacon home router
+# Only an order: Beacon starts systemd-networkd itself once it has a network
+# to run, and leaves the machine's network alone until then.
+After=local-fs.target dbus.service nftables.service systemd-networkd.service NetworkManager.service docker.service
+# No start limit: a few quick restarts (an update, a crash, an admin) must
+# never leave the house without its router until someone runs reset-failed.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# As root, which changing the network needs. Without --data it keeps its
+# database in /var/lib/beacon and its settings file in /etc/beacon.
+ExecStart=/usr/local/bin/beacond --bind 0.0.0.0:8788 --web /usr/local/share/beacon/web
+# Confirms settings that wait for Keep, or reads /etc/beacon/config.json
+# again when none do.
+ExecReload=/bin/kill -USR1 $MAINPID
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

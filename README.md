@@ -45,6 +45,43 @@ icons are [weaver-icons](https://github.com/maxmaster55/weaver-icons), and
 the mascot is [material-mascot](https://github.com/maxmaster55/material-mascot)'s
 `mascot-core`, painted on a canvas in the theme's colour.
 
+## Install on a router
+
+On Debian, Ubuntu or Raspberry Pi OS, as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/maxmaster55/beacon/main/scripts/install.sh | sudo sh
+```
+
+It installs the programs Beacon drives (nftables, dnsmasq, hostapd and the
+like) and the [latest release](https://github.com/maxmaster55/beacon/releases/latest),
+which runs as root under `beacon.service`. Then it prints the page's
+address, on port 8788, and the setup code for the first visit. **Your
+network stays as it is** until you choose ports on that page and press
+Apply; read [this](#before-beacon-touches-a-real-network) before you do.
+
+- `--port N` serves the page on another port, and `--with-sing-box` also
+  installs what [Remote server](#going-out-through-a-remote-server) needs.
+  With the command above, options go after `sudo sh -s --`. `--help` lists
+  the rest.
+- **Releases** are for amd64 so far. `beacond` in them is linked with musl,
+  so an older distribution's libraries do not matter.
+- **Updates.** Beacon looks for a new release once a day and downloads it;
+  its checksum must match the published one. It is installed when you press
+  Update in Settings, Password and system, and Beacon restarts into it.
+  Pre-releases are skipped. Running the installer again updates too.
+- **Going back.** The version before the last update from Settings is kept:
+
+  ```sh
+  cd /usr/local && sudo mv bin/beacond.prev bin/beacond && sudo rm -r share/beacon/web && sudo mv share/beacon/web.prev share/beacon/web && sudo systemctl restart beacon
+  ```
+
+- **Removing.** `sudo beacon-uninstall` removes Beacon and keeps its
+  settings; `--purge` deletes those as well. Restart the machine
+  afterwards, and its network is as it was before Beacon.
+
+`sh scripts/release.sh` builds the release files.
+
 ## Build and run
 
 ```sh
@@ -114,7 +151,7 @@ Beacon only ever touches its own tables and its own units, so other rules on
 the machine (Docker's, for one) stay as they are. The units live in `/run`,
 which is cleared at boot: remove Beacon and restart, and the machine is as
 it was. `beacond` puts the kept settings back each time it starts, so run
-it as a system service.
+it as a system service, which the [installer](#install-on-a-router) sets up.
 
 On a machine with Docker, Docker sets the kernel's forwarding policy to
 drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
@@ -123,6 +160,9 @@ publishes stay reachable from the internet, as on any Docker host.
 
 `beacond --render DIR` writes the files your settings turn into without
 applying anything; add `--config FILE` to render a settings export.
+
+If systemd-networkd is not running, `beacond` starts it, but only once there
+is a network for it to run.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -368,6 +408,7 @@ python3 scripts/check-net-rules.py    # firewall and DNS, with real traffic in n
 python3 scripts/check-shared-subnet.py   # the same for a modem on the home subnet
 sudo python3 scripts/check-net-apply.py   # beacond for real, in namespaces: apply, undo, restart
 sudo python3 scripts/check-net-tunnel.py  # the remote server, with real sing-box traffic
+sh scripts/check-install.sh           # what the installer would do, changing nothing
 python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser
 python3 scripts/check-net-web.py --only motion   # just how lists and widgets move

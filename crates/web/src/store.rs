@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use beacon_proto::net::{
-    ClientMsg, Config, Device, HistoryPoint, Lookup, Revision, ServerMsg, Snapshot, Staged, Tool,
+    ClientMsg, Config, Device, HistoryPoint, Lookup, Release, Revision, ServerMsg, Snapshot, Staged, Tool,
 };
 use beacon_proto::{Event as LogEvent, Job, JobState, Level, Range};
 use leptos::prelude::*;
@@ -60,6 +60,8 @@ pub struct Store {
     pub demo: RwSignal<bool>,
     pub tools: RwSignal<Vec<Tool>>,
     pub notify_url: RwSignal<String>,
+    /// Beacon's own version, and what is known of a newer one.
+    pub release: RwSignal<Release>,
     pub events: RwSignal<VecDeque<LogEvent>>,
     pub revisions: RwSignal<Vec<Revision>>,
     pub lookups: RwSignal<Vec<Lookup>>,
@@ -104,6 +106,7 @@ impl Store {
             demo: RwSignal::new(false),
             tools: RwSignal::new(Vec::new()),
             notify_url: RwSignal::new(String::new()),
+            release: RwSignal::new(Release::default()),
             events: RwSignal::new(VecDeque::new()),
             revisions: RwSignal::new(Vec::new()),
             lookups: RwSignal::new(Vec::new()),
@@ -176,8 +179,9 @@ impl Store {
                 jobs,
                 notify_url,
                 tools,
+                beacon,
             } => {
-                if reload_for(version) {
+                if reload_for(version, &beacon) {
                     return;
                 }
                 self.demo.set(demo);
@@ -251,6 +255,7 @@ impl Store {
                 self.notify_url.set(notify_url);
                 self.say("Saved.");
             }
+            ServerMsg::Release(release) => self.release.set(release),
         }
     }
 
@@ -420,27 +425,31 @@ impl Store {
 }
 
 /// Reloads the page when the server speaks another version of the protocol,
-/// once per version: the page it then gets is the one that goes with it.
-/// True when the page is going away. If a reload did not help, the page
-/// stays and says so.
-fn reload_for(version: u32) -> bool {
+/// or is another Beacon after an update, once per version: the page it then
+/// gets is the one that goes with it. True when the page is going away. If a
+/// reload did not help, the page stays, and says so if the protocol differs.
+fn reload_for(protocol: u32, beacon: &str) -> bool {
     let storage = window().session_storage().ok().flatten();
-    if version == beacon_proto::net::VERSION {
+    let speaks = protocol == beacon_proto::net::VERSION;
+    if speaks && (beacon.is_empty() || beacon == env!("CARGO_PKG_VERSION")) {
         if let Some(storage) = storage {
             let _ = storage.remove_item(RELOADED_KEY);
         }
         return false;
     }
+    let version = if speaks { beacon.to_owned() } else { protocol.to_string() };
     let tried = storage
         .as_ref()
         .and_then(|storage| storage.get_item(RELOADED_KEY).ok().flatten())
-        .is_some_and(|tried| tried == version.to_string());
+        .is_some_and(|tried| tried == version);
     if tried || storage.is_none() {
-        store().say("This page and the router's Beacon are different versions. Reload once both are updated.");
+        if !speaks {
+            store().say("This page and the router's Beacon are different versions. Reload once both are updated.");
+        }
         return false;
     }
     if let Some(storage) = storage {
-        let _ = storage.set_item(RELOADED_KEY, &version.to_string());
+        let _ = storage.set_item(RELOADED_KEY, &version);
     }
     window().location().reload().is_ok()
 }
