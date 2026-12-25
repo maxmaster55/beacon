@@ -240,7 +240,7 @@ def main():
     sh("ip", "addr", "add", "192.168.1.1/24", "dev", "br-lan")
     sh("ip", "link", "add", "br-guest", "type", "bridge")
     sh("ip", "addr", "add", "192.168.9.1/24", "dev", "br-guest")
-    sh("ip", "link", "add", "wg0", "type", "dummy")
+    sh("ip", "link", "add", "wg0", "type", "bridge")
     sh("ip", "addr", "add", "10.8.0.1/24", "dev", "wg0")
     for name, ns, ip, mac in [("p", pc, "192.168.1.10", PC_MAC), ("c", camera, "192.168.1.80", CAMERA_MAC),
                               ("l", laptop, "192.168.1.30", LAPTOP_MAC), ("n", nas, "192.168.1.40", NAS_MAC)]:

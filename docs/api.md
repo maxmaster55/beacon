@@ -104,7 +104,7 @@ snake_case.
 
 On connect the server sends, in order:
 
-1. `hello` — `{"type":"hello","version":5,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...]}`.
+1. `hello` — `{"type":"hello","version":6,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...]}`.
    `version` is `net::VERSION`; it goes up whenever a message changes shape.
    A client should check it and say so when it does not match.
 2. `snapshot` — the live state (see below), then again every couple of
@@ -117,7 +117,7 @@ On connect the server sends, in order:
 | `type`      | Fields                                                    |
 |-------------|-----------------------------------------------------------|
 | `hello`     | `version, demo, events, jobs, notify_url, tools`          |
-| `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, alerts, budget` |
+| `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, tunnel, alerts, budget` |
 | `staged`    | the `Staged` struct: config, draft, pending apply         |
 | `event`     | `time, app, text` — one line of the activity list          |
 | `error`     | `text` — an action was refused                            |
@@ -144,6 +144,8 @@ On connect the server sends, in order:
 | `forget_device`  | `mac`                | Forget a device that is away          |
 | `wake`           | `mac`                | Wake-on-LAN                           |
 | `add_peer`       | `name`               | New WireGuard peer → `peer_added`     |
+| `tunnel_link`    | `link`               | Fill in the remote server from a `vless://`, `trojan://` or `ssh://` link |
+| `test_tunnel`    |                      | Try the draft's remote server → `notice` or `error` |
 | `diagnose`       | `probe, target`      | Ping/trace/lookup → `job` lines       |
 | `history`        | `range`              | → `history`                           |
 | `show_file`      | `kind, draft`        | → `file`                              |

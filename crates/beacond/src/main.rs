@@ -19,6 +19,7 @@ mod provider;
 mod render;
 mod stage;
 mod system;
+mod tunnel;
 mod usage;
 mod validate;
 mod watch;
@@ -69,6 +70,9 @@ pub struct Shared {
     /// The devices last given to the firewall as paused and slowed; `None`
     /// forces a resend, which every reload of the rules needs.
     pub enforced_sent: Mutex<Option<render::Enforced>>,
+    pub tunnel: Mutex<tunnel::Health>,
+    /// Held while a remote server is being tried out.
+    pub testing: tokio::sync::Mutex<()>,
     pub lists_changed: tokio::sync::Notify,
     /// Generated files, leases and the DNS log.
     pub run: PathBuf,
@@ -195,6 +199,9 @@ fn render_to(
     }
     if let Some(text) = rendered.pppd {
         files.push(("pppd.conf".to_owned(), text));
+    }
+    if let Some(text) = rendered.tunnel {
+        files.push(("sing-box.json".to_owned(), text));
     }
     files.extend(rendered.networkd);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -332,6 +339,8 @@ async fn main() {
         dns: Mutex::default(),
         line: Mutex::default(),
         enforced_sent: Mutex::new(None),
+        tunnel: Mutex::default(),
+        testing: tokio::sync::Mutex::default(),
         lists_changed: tokio::sync::Notify::new(),
         run,
         config_file: config_path,
@@ -400,6 +409,7 @@ async fn main() {
     }
     tokio::spawn(watch::observe_loop(shared.clone()));
     tokio::spawn(watch::latency_loop(shared.clone()));
+    tokio::spawn(watch::tunnel_loop(shared.clone()));
     tokio::spawn(watch::lists_loop(shared.clone()));
     tokio::spawn(watch::ddns_loop(shared.clone()));
     tokio::spawn(provider::login_loop(shared.clone()));

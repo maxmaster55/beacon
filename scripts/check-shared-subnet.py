@@ -20,7 +20,7 @@ WIFI_MAC='02:00:00:00:00:60'
 
 def main():
     work=Path(tempfile.mkdtemp(prefix='beacon-shared-'))
-    modem,ap,wifi,internet=Ns(),Ns(),Ns(),Ns()
+    modem,ap,wifi,internet,remote=Ns(),Ns(),Ns(),Ns(),Ns()
     daemons=[]
     def inside(ns,*commands):
         for command in commands:
@@ -137,13 +137,45 @@ while True:
             got=rules.speed(ap,way,'203.0.113.1',9100)
             check(f'a slowed device is held to 2 Mb/s {way} in a shared subnet ({got:.0f} kB/s)',rules.near(got,250))
         rules.hold(str(work))
+        # The remote server: its port leads to a machine that says who called.
+        # Both ways out go by one bridge here, so the rules must tell the
+        # home's traffic from the modem's by address.
+        settings.pop('qos');settings['devices']=[]
+        settings['firewall']={'forwards':[{'id':1,'name':'Web','proto':'tcp','port':8096,'to':'10.10.10.50','to_port':8000,'enabled':True}]}
+        settings['tunnel']={'enabled':True,'host':'198.51.100.24','sni':'www.example.com','id':'b831381d-6324-4d53-ad4f-8cda48b30811','public_key':'A'*43}
+        (work/'settings.json').write_text(json.dumps(settings))
+        sh(rules.BEACOND,'--data',str(work/'data'),'--render',str(work/'out'),'--config',str(work/'settings.json'))
+        load_rules()
+        for ns in (ap,wifi):
+            check('without the remote server\'s port nothing leaks past it',rules.connect(ns,'203.0.113.1',9000) is None)
+        pair('beacon-tun','far',remote)
+        sh('ip','addr','add','198.18.254.1/30','dev','beacon-tun');sh('ip','link','set','beacon-tun','up')
+        inside(remote,['ip','link','set','lo','up'],['ip','addr','add','198.18.254.2/30','dev','far'],
+            ['ip','addr','add','203.0.113.1/32','dev','lo'],['ip','link','set','far','up'])
+        far=json.loads(remote.run('ip','-j','link','show','far').stdout)[0]['address']
+        sh('ip','neigh','add','198.18.254.2','lladdr',far,'dev','beacon-tun')
+        # As beacond's `tunnel::steer` does.
+        sh('ip','route','add','default','via','198.18.254.2','dev','beacon-tun','table','3050')
+        sh('ip','rule','add','pref','3050','fwmark','0xbea','lookup','main','suppress_prefixlength','0')
+        sh('ip','rule','add','pref','3051','fwmark','0xbea','lookup','3050')
+        server=remote.spawn(sys.executable,'-c',rules.SERVER,'9000')
+        daemons.append(server);server.stdout.readline()
+        for label,ns in (('AP-side',ap),('modem Wi-Fi-side',wifi)):
+            seen=rules.connect(ns,'203.0.113.1',9000)
+            check(f'the {label} client goes out through the remote server',seen=='198.18.254.1',str(seen))
+        check('the two sides still talk directly',rules.connect(wifi,'10.10.10.50',8000)=='10.10.10.60')
+        check('the remote server cannot open connections into the home',rules.connect(remote,'10.10.10.50',8000) is None and rules.connect(remote,'198.18.254.1',53) is None)
+        inside(modem,['ip','addr','add','198.51.100.9/32','dev','lo'])
+        seen=modem.py(rules.CONNECT.format(host='10.10.10.254',port=8096).replace('timeout=2','timeout=2, source_address=("198.51.100.9",0)')).stdout.strip()
+        # One bridge for both sides: a forward arrives with the router's address.
+        check('a port forward still answers the internet the way it came',seen=='10.10.10.254',seen)
         failed=rules.results.count(False)
         print(f'{len(rules.results)-failed} ok, {failed} fail')
         if failed:raise SystemExit(1)
     finally:
         for process in daemons:
             process.terminate();process.wait(timeout=4)
-        for ns in (modem,ap,wifi,internet):ns.proc.kill()
+        for ns in (modem,ap,wifi,internet,remote):ns.proc.kill()
         shutil.rmtree(work)
 
 if __name__=='__main__':

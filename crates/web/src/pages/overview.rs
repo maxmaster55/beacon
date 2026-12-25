@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use beacon_proto::net::{ClientMsg, DeviceRole, FileKind, Medium, Probe, Role, LAN_BRIDGE};
+use beacon_proto::net::{ClientMsg, DeviceRole, Fallback, FileKind, Medium, Probe, Role, TunnelState, TunnelUse, LAN_BRIDGE, TUNNEL_IFACE};
 use beacon_proto::{Level, Range};
 use leptos::prelude::*;
 use weaver_layout::DragReorder;
@@ -11,7 +11,7 @@ use weaver_layout::DragReorder;
 use crate::fmt;
 use crate::mascot::{self, LiveMascot};
 use crate::motion::{self, Spring};
-use crate::pages::devices::{icon_for, medium_word};
+use crate::pages::devices::{icon_for, medium_word, shape_of};
 use crate::pages::settings::budget;
 use crate::store::store;
 use crate::ui::chart::{HistoryChart, Metric};
@@ -361,7 +361,9 @@ fn story() -> (String, String) {
     if !store.entered.get() {
         return ("Waking up…".into(), "Connecting to the router.".into());
     }
-    let confirming = store.staged.with(|s| s.confirm.is_some());
+    // The settings in use, not the draft.
+    let (confirming, who, fallback) =
+        store.staged.with(|s| (s.confirm.is_some(), s.applied.tunnel.who, s.applied.tunnel.fallback));
     store.snap.with(|snap| {
         let internet = &snap.internet;
         let online = snap.devices.iter().filter(|d| d.online).count();
@@ -384,6 +386,11 @@ fn story() -> (String, String) {
                 "Keep the new settings?".into(),
                 "They are running now. Press Keep below, or they are undone when the minute is up.".into(),
             )
+        } else if snap.tunnel.state == TunnelState::Down && fallback == Fallback::Block && who == TunnelUse::Everyone {
+            (
+                "The remote server is not answering.".into(),
+                "Your own connection works, but nothing goes out without the server. Beacon keeps trying.".into(),
+            )
         } else {
             let headline = match online {
                 0 => "Online. Nobody is home.".to_owned(),
@@ -394,6 +401,12 @@ fn story() -> (String, String) {
                 Some(ms) => format!("The internet answers in {ms:.0} ms."),
                 None => "The internet is connected.".to_owned(),
             };
+            if snap.tunnel.state == TunnelState::Up {
+                status.push_str(match who {
+                    TunnelUse::Everyone => " Your home goes out through the remote server.",
+                    TunnelUse::Chosen => " The devices you chose go out through the remote server.",
+                });
+            }
             status.push_str(match fresh {
                 0 => " Nothing needs you.",
                 1 => " One device you have not seen before has joined.",
@@ -559,7 +572,7 @@ fn Figures() -> impl IntoView {
                 <div class="stat-label">"Ads and trackers blocked"</div>
                 <div class="stat-num">
                     <span id="block-num">{move || format!("{:.0}", blocked.get().max(0.0))}</span>
-                    <small id="block-of">{move || format!("% of {} lookups", snap.with(|s| s.dns.queries))}</small>
+                    <small id="block-of">{move || format!("% of {} lookups", snap.with(|s| fmt::count(s.dns.queries)))}</small>
                 </div>
                 <div class="meter">
                     <div class="meter-fill" id="block-bar" style:transform=move || format!("scaleX({:.4})", bar.get().clamp(0.0, 1.0))></div>
@@ -741,6 +754,8 @@ fn Alert(key: String) -> impl IntoView {
         view! { <span class="actions"><a class="more" href="#settings/internet">"Open Settings"</a></span> }.into_any()
     } else if key.starts_with("budget") {
         view! { <span class="actions"><a class="more" href="#settings/budget">"Data budget"</a></span> }.into_any()
+    } else if key == "tunnel" {
+        view! { <span class="actions"><a class="more" href="#settings/server">"Remote server"</a></span> }.into_any()
     } else {
         ().into_any()
     };
@@ -820,10 +835,7 @@ fn Talkers() -> impl IntoView {
             <div class="list" id="talkers">
                 <For each=move || busiest.get() key=|mac| mac.clone() let:mac>
                     {
-                        let mac_idx = mac.clone();
-                        let index = Signal::derive(move || {
-                            busiest.with(|b| b.iter().position(|m| *m == mac_idx).unwrap_or(0))
-                        });
+                        let shape = shape_of(&mac);
                         let mac_dev = mac.clone();
                         let device = Memo::new(move |_| {
                             store.snap.with(|s| s.devices.iter().find(|d| d.mac == mac_dev).cloned())
@@ -844,7 +856,7 @@ fn Talkers() -> impl IntoView {
                         let is_leaving = move || listed.is_leaving(&mac_leave);
                         view! {
                             <a class="item" data-device=mac.clone() class:leaving=is_leaving href=format!("#device/{mac}")>
-                                <Blob index=index lively=true icon=icon />
+                                <Blob index=shape lively=true icon=icon />
                                 <span class="grow">
                                     <b>{read(|d| d.name.clone())}</b>
                                     <span class="sub">{read(|d| format!("{} · {}", d.ip, medium_word(d)))}</span>
@@ -870,12 +882,13 @@ fn Talkers() -> impl IntoView {
 fn Links() -> impl IntoView {
     let store = store();
     let names = move || {
-        store.snap.with(|s| s.links.iter().filter(|l| l.role != Role::Other).map(|l| l.name.clone()).collect::<Vec<_>>())
+        store.snap.with(|s| s.links.iter().filter(|l| l.role != Role::Other && l.name != TUNNEL_IFACE).map(|l| l.name.clone()).collect::<Vec<_>>())
     };
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="Connections">
             <h2>"Connections"</h2>
             <div class="list" id="links">
+                <ServerLink />
                 <For each=names key=|name| name.clone() let:name>
                     {
                         let link = Memo::new(move |_| store.snap.with(|s| s.links.iter().find(|l| l.name == name).cloned()));
@@ -922,6 +935,39 @@ fn Links() -> impl IntoView {
                 </Show>
             </div>
         </section>
+    }
+}
+
+/// The remote server, among the connections while it is in use.
+#[component]
+fn ServerLink() -> impl IntoView {
+    let store = store();
+    let tunnel = Memo::new(move |_| store.snap.with(|s| s.tunnel.clone()));
+    let state = move || tunnel.with(|t| t.state);
+    let detail = move || {
+        let host = store.staged.with(|s| s.applied.tunnel.host.clone());
+        match tunnel.with(|t| t.latency_ms) {
+            Some(ms) => format!("{host} · {ms:.0} ms"),
+            None => host,
+        }
+    };
+    view! {
+        <Show when=move || state() != TunnelState::Off>
+            <a class="item" href="#settings/server">
+                <span class=move || if state() == TunnelState::Up { "dot" } else { "dot off" }></span>
+                <span class="grow">
+                    <b>"Remote server"</b>
+                    <span class="sub">{detail}</span>
+                </span>
+                <span class=move || if state() == TunnelState::Up { "tag on" } else { "tag" }>
+                    {move || match state() {
+                        TunnelState::Up => "Up",
+                        TunnelState::Down => "Not answering",
+                        TunnelState::Connecting | TunnelState::Off => "Connecting",
+                    }}
+                </span>
+            </a>
+        </Show>
     }
 }
 
@@ -1069,9 +1115,9 @@ fn DnsShieldWidget() -> impl IntoView {
             </div>
             <dl class="facts">
                 <dt>"Lookups today"</dt>
-                <dd>{move || format!("{:.0} ({:.0} blocked)", queries_s.get().max(0.0), blocked_s.get().max(0.0))}</dd>
+                <dd>{move || format!("{} ({} blocked)", fmt::count(queries_s.get().max(0.0).round() as u64), fmt::count(blocked_s.get().max(0.0).round() as u64))}</dd>
                 <dt>"Blocklist domains"</dt>
-                <dd>{move || format!("{:.0}", listed_s.get().max(0.0))}</dd>
+                <dd>{move || fmt::count(listed_s.get().max(0.0).round() as u64)}</dd>
                 <dt>"Upstream resolvers"</dt>
                 <dd class="mono">{upstream}</dd>
                 <dt>"Local DNS records"</dt>
@@ -1247,9 +1293,9 @@ fn FirewallWidget() -> impl IntoView {
             </div>
             <dl class="facts">
                 <dt>"Active connections"</dt>
-                <dd>{move || format!("{:.0}", conns_s.get().max(0.0))}</dd>
+                <dd>{move || fmt::count(conns_s.get().max(0.0).round() as u64)}</dd>
                 <dt>"WAN packets dropped"</dt>
-                <dd>{move || format!("{:.0} since midnight", dropped_s.get().max(0.0))}</dd>
+                <dd>{move || format!("{} since midnight", fmt::count(dropped_s.get().max(0.0).round() as u64))}</dd>
                 <dt>"Port forwards"</dt>
                 <dd>{move || format!("{} active", summary().0)}</dd>
                 <dt>"Custom rules"</dt>

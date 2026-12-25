@@ -1372,7 +1372,7 @@ dependencies = [
 [[package]]
 name = "mascot-core"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/material-mascot#b75aa30c01e166d92ffb80a424dbdfaeebfcfd7c"
+source = "git+https://github.com/maxmaster55/material-mascot#63a5c1ec46eca6a668f4f5b1ef1b42f3569e10be"
 
 [[package]]
 name = "matchit"

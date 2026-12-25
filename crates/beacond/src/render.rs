@@ -9,10 +9,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use beacon_proto::net::{
-    Action, Band, Config, DeviceRole, Held, Proto, Rule, WanMode, WifiSecurity, Zone, GUEST_BRIDGE,
-    LAN_BRIDGE, VPN_IFACE,
+    Action, Band, Config, DeviceRole, Fallback, Held, Proto, Rule, TunnelUse, WanMode,
+    WifiSecurity, Zone, GUEST_BRIDGE, LAN_BRIDGE, TUNNEL_IFACE, VPN_IFACE,
 };
 
+use crate::tunnel;
 use crate::validate::{guest_net, lan_net, protos, Net};
 
 pub const TABLE: &str = "beacon";
@@ -48,6 +49,8 @@ pub struct Rendered {
     pub hostapd: Option<String>,
     /// pppd's options file, when the provider wants PPPoE.
     pub pppd: Option<String>,
+    /// sing-box's settings, when a remote server is used.
+    pub tunnel: Option<String>,
     /// `tc` argument lists, run in order. Failures of `del` are expected.
     pub tc: Vec<Vec<String>>,
 }
@@ -91,6 +94,16 @@ fn outward(config: &Config) -> String {
     }
 }
 
+/// Every way out to the internet, the one to the remote server included. A
+/// rule about the internet is written once for each.
+fn ways_out(config: &Config) -> Vec<String> {
+    let mut ways = vec![outward(config)];
+    if config.tunnel.enabled {
+        ways.push(format!("oifname \"{TUNNEL_IFACE}\""));
+    }
+    ways
+}
+
 /// Matches what reaches the router from the internet; see [`outward`].
 fn inward(config: &Config) -> String {
     let wan = wan_dev(config);
@@ -100,12 +113,34 @@ fn inward(config: &Config) -> String {
     }
 }
 
-fn zone_dev(config: &Config, zone: Zone) -> Option<&str> {
+/// Every way in from the internet; see [`ways_out`].
+fn ways_in(config: &Config) -> Vec<String> {
+    let mut ways = vec![inward(config)];
+    if config.tunnel.enabled {
+        ways.push(format!("iifname \"{TUNNEL_IFACE}\""));
+    }
+    ways
+}
+
+/// The ways out to the internet, as nftables writes them: the provider's
+/// port and, when it is used, the one to the remote server. What is said
+/// about the internet is meant for both.
+fn internet_devs(config: &Config) -> String {
+    let wan = wan_dev(config);
+    if config.tunnel.enabled {
+        format!("{{ \"{wan}\", \"{TUNNEL_IFACE}\" }}")
+    } else {
+        format!("\"{wan}\"")
+    }
+}
+
+fn zone_dev(config: &Config, zone: Zone) -> Option<String> {
+    let quoted = |dev: &str| format!("\"{dev}\"");
     match zone {
-        Zone::Home => Some(LAN_BRIDGE),
-        Zone::Internet => Some(wan_dev(config)),
-        Zone::Guest => guest_on(config).then_some(GUEST_BRIDGE),
-        Zone::Vpn => config.vpn.enabled.then_some(VPN_IFACE),
+        Zone::Home => Some(quoted(LAN_BRIDGE)),
+        Zone::Internet => Some(internet_devs(config)),
+        Zone::Guest => guest_on(config).then(|| quoted(GUEST_BRIDGE)),
+        Zone::Vpn => config.vpn.enabled.then(|| quoted(VPN_IFACE)),
         Zone::Router => None,
     }
 }
@@ -128,9 +163,10 @@ pub fn all(config: &Config, run: &Path) -> Rendered {
         meter: meter(config),
         docker: docker(config),
         networkd: networkd(config),
-        dnsmasq: dnsmasq(config, run),
+        dnsmasq: dnsmasq(config, run, tunnel::carries_dns(config)),
         hostapd: config.wifi.enabled.then(|| hostapd(config)),
         pppd: (config.wan.mode == WanMode::Pppoe).then(|| pppd(config)),
+        tunnel: config.tunnel.enabled.then(|| tunnel::settings(config)),
         tc: tc(config),
     }
 }
@@ -150,13 +186,13 @@ fn comment(name: &str) -> &str {
 fn user_rule(config: &Config, rule: &Rule) -> Option<String> {
     let mut line = String::new();
     if let Some(dev) = zone_dev(config, rule.from) {
-        write!(line, "iifname \"{dev}\" ").unwrap();
+        write!(line, "iifname {dev} ").unwrap();
     } else {
         return None;
     }
     match rule.to {
         Zone::Router => {}
-        zone => write!(line, "oifname \"{}\" ", zone_dev(config, zone)?).unwrap(),
+        zone => write!(line, "oifname {} ", zone_dev(config, zone)?).unwrap(),
     }
     if !rule.source.is_empty() {
         write!(line, "ip saddr {} ", rule.source).unwrap();
@@ -185,6 +221,7 @@ pub fn nftables(config: &Config) -> String {
     let wan = wan_dev(config);
     let guest = guest_on(config);
     let vpn = config.vpn.enabled;
+    let internet = internet_devs(config);
     let mut out = String::from(HEADER);
     // Replace the whole table in one transaction: declare it so the delete
     // cannot fail, delete it, then define it again.
@@ -230,25 +267,33 @@ pub fn nftables(config: &Config) -> String {
     )
     .unwrap();
 
+    if config.tunnel.enabled {
+        to_remote_server(config, &mut out);
+    }
+
     // Per-device uploads, counted before anything is decided. Downloads are
     // counted in `meter`, where the device's hardware address is known.
     out.push_str("\tchain account {\n\t\ttype filter hook forward priority -10; policy accept;\n");
-    writeln!(
-        out,
-        "\t\tiifname {{ {} }} {} update @acct_up {{ ether saddr counter }}",
-        home_bridges(config),
-        outward(config)
-    )
-    .unwrap();
+    for outward in ways_out(config) {
+        writeln!(
+            out,
+            "\t\tiifname {{ {} }} {outward} update @acct_up {{ ether saddr counter }}",
+            home_bridges(config)
+        )
+        .unwrap();
+    }
     out.push_str("\t}\n\n");
 
     // Marks what the router forwards from the internet, for the meter.
-    writeln!(
-        out,
-        "\tchain from_internet_mark {{\n\t\ttype filter hook forward priority -10; policy accept;\n\t\t{} meta mark set meta mark | {FROM_INTERNET}\n\t}}\n",
-        inward(config)
-    )
-    .unwrap();
+    out.push_str("\tchain from_internet_mark {\n\t\ttype filter hook forward priority -10; policy accept;\n");
+    for inward in ways_in(config) {
+        writeln!(
+            out,
+            "\t\t{inward} meta mark set meta mark | {FROM_INTERNET}"
+        )
+        .unwrap();
+    }
+    out.push_str("\t}\n\n");
 
     // What may reach the router itself. Only the internet side and guests
     // are restricted; other interfaces, such as Docker's, are left alone.
@@ -277,7 +322,9 @@ pub fn nftables(config: &Config) -> String {
     // is the public boundary; treating the bridge as hostile would drop DHCP,
     // DNS and management from every home device.
     if config.wan.mode != WanMode::Shared {
-        writeln!(out, "\t\tiifname \"{wan}\" jump from_internet").unwrap();
+        writeln!(out, "\t\tiifname {internet} jump from_internet").unwrap();
+    } else if config.tunnel.enabled {
+        writeln!(out, "\t\tiifname \"{TUNNEL_IFACE}\" jump from_internet").unwrap();
     }
     out.push_str("\t}\n\n");
 
@@ -315,15 +362,36 @@ pub fn nftables(config: &Config) -> String {
     // Device rules come first so they also cut connections already open.
     // They hold only for traffic toward the internet: in a shared subnet
     // the modem's own frames to the home network never match.
-    let outward = outward(config);
-    writeln!(out, "\t\tether saddr @blocked {outward} reject").unwrap();
-    writeln!(out, "\t\tether saddr @paused {outward} reject").unwrap();
-    writeln!(
-        out,
-        "\t\tiifname {{ {} }} {outward} jump limit_up",
-        home_bridges(config)
-    )
-    .unwrap();
+    for outward in ways_out(config) {
+        writeln!(out, "\t\tether saddr @blocked {outward} reject").unwrap();
+        writeln!(out, "\t\tether saddr @paused {outward} reject").unwrap();
+        writeln!(
+            out,
+            "\t\tiifname {{ {} }} {outward} jump limit_up",
+            home_bridges(config)
+        )
+        .unwrap();
+    }
+    if config.tunnel.enabled {
+        // What is meant for the remote server never leaves another way, also
+        // on connections already open and while the server is away. The
+        // tunnel carries no IPv6, so that is refused whatever was chosen. A
+        // shared subnet has no IPv6 of Beacon's to refuse.
+        let what = match (config.tunnel.fallback, config.wan.mode) {
+            (Fallback::Block, _) => Some(""),
+            (Fallback::Direct, WanMode::Shared) => None,
+            (Fallback::Direct, _) => Some("meta nfproto ipv6 "),
+        };
+        if let Some(what) = what {
+            writeln!(
+                out,
+                "\t\t{what}meta mark {} {} reject",
+                tunnel::MARK,
+                outward(config)
+            )
+            .unwrap();
+        }
+    }
     let through = config
         .firewall
         .rules
@@ -359,14 +427,14 @@ pub fn nftables(config: &Config) -> String {
     if guest {
         writeln!(
             out,
-            "\t\tiifname \"{GUEST_BRIDGE}\" oifname \"{wan}\" accept"
+            "\t\tiifname \"{GUEST_BRIDGE}\" oifname {internet} accept"
         )
         .unwrap();
         writeln!(out, "\t\tiifname \"{GUEST_BRIDGE}\" reject").unwrap();
     }
     writeln!(
         out,
-        "\t\tiifname \"{wan}\" counter name wan_dropped drop\n\t}}\n"
+        "\t\tiifname {internet} counter name wan_dropped drop\n\t}}\n"
     )
     .unwrap();
 
@@ -401,7 +469,7 @@ pub fn nftables(config: &Config) -> String {
     // IPv4 only: the provider's IPv6 addresses are routed as they are.
     writeln!(
         out,
-        "\t\tmeta nfproto ipv4 oifname \"{wan}\" masquerade\n\t}}\n}}"
+        "\t\tmeta nfproto ipv4 oifname {internet} masquerade\n\t}}\n}}"
     )
     .unwrap();
     out
@@ -698,6 +766,60 @@ pub fn bridge_nat(config: &Config, bridge_mac: &str) -> String {
     out
 }
 
+/// Marks what goes to the remote server. Routing sends marked traffic there;
+/// see `tunnel::steer`.
+fn to_remote_server(config: &Config, out: &mut String) {
+    let mark = tunnel::MARK;
+    let everyone = config.tunnel.who == TunnelUse::Everyone;
+    if !everyone {
+        let chosen: Vec<&str> = config
+            .devices
+            .iter()
+            .filter(|rule| rule.tunnel)
+            .map(|rule| rule.mac.as_str())
+            .collect();
+        out.push_str("\tset tunnelled {\n\t\ttype ether_addr\n");
+        if !chosen.is_empty() {
+            writeln!(out, "\t\telements = {{ {} }}", chosen.join(", ")).unwrap();
+        }
+        out.push_str("\t}\n\n");
+    }
+    out.push_str(
+        "\tchain tunnel {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n",
+    );
+    // Answers go back the way the question came, as for a port forward.
+    out.push_str("\t\tct direction reply return\n");
+    // Networks the person has given a route of their own.
+    for route in config.routes.iter().filter(|r| r.enabled) {
+        writeln!(out, "\t\tip daddr {} return", route.dest).unwrap();
+    }
+    // In a shared subnet the internet's own connections, such as those to a
+    // port forward, come in on the home bridge too. Those are not the home's.
+    let home = match config.wan.mode {
+        WanMode::Shared => format!(
+            "iifname \"{LAN_BRIDGE}\" ip saddr {}",
+            lan_net(config).cidr()
+        ),
+        _ => format!("iifname \"{LAN_BRIDGE}\""),
+    };
+    if everyone {
+        writeln!(out, "\t\t{home} meta mark set {mark}").unwrap();
+        if config.vpn.enabled {
+            writeln!(out, "\t\tiifname \"{VPN_IFACE}\" meta mark set {mark}").unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "\t\t{home} ether saddr @tunnelled meta mark set {mark}"
+        )
+        .unwrap();
+    }
+    if config.tunnel.guests && guest_on(config) {
+        writeln!(out, "\t\tiifname \"{GUEST_BRIDGE}\" meta mark set {mark}").unwrap();
+    }
+    out.push_str("\t}\n\n");
+}
+
 /// Docker sets the kernel's forwarding policy to drop, which would stop a
 /// router routing. Its `DOCKER-USER` chain is the documented place to let
 /// other traffic through; ours is a chain it jumps to.
@@ -878,7 +1000,8 @@ fn guest_pool(net: Net) -> (String, String) {
     }
 }
 
-pub fn dnsmasq(config: &Config, run: &Path) -> String {
+/// With `far`, names are looked up through the remote server.
+pub fn dnsmasq(config: &Config, run: &Path, far: bool) -> String {
     let lan = lan_net(config);
     let domain = &config.lan.domain;
     let mut out = String::from(HEADER);
@@ -898,8 +1021,12 @@ pub fn dnsmasq(config: &Config, run: &Path) -> String {
     if !config.wan.ipv6 {
         out.push_str("filter-AAAA\n");
     }
-    for server in &config.dns.upstream {
-        writeln!(out, "server={server}").unwrap();
+    if far {
+        writeln!(out, "server=127.0.0.1#{}", tunnel::DNS_PORT).unwrap();
+    } else {
+        for server in &config.dns.upstream {
+            writeln!(out, "server={server}").unwrap();
+        }
     }
     writeln!(out, "domain={domain}\nlocal=/{domain}/\nexpand-hosts").unwrap();
     writeln!(out, "host-record=router.{domain},{}", lan.addr).unwrap();
@@ -1505,7 +1632,7 @@ mod tests {
         assert!(lan.contains("[IPv6SendRA]\nEmitDNS=no"));
         config.dns.deny = vec!["example.com".into(), "both.example".into()];
         config.dns.allow = vec!["ok.example.com".into(), "both.example".into()];
-        let text = dnsmasq(&config, Path::new("/run/beacon"));
+        let text = dnsmasq(&config, Path::new("/run/beacon"), false);
         assert!(text.contains("\nserver=/ok.example.com/#\n"));
         assert!(!text.contains("server=/both.example/"));
     }
@@ -1549,7 +1676,7 @@ mod tests {
 
     #[test]
     fn dnsmasq_hands_out_addresses_and_blocks() {
-        let text = dnsmasq(&full(), Path::new("/var/lib/beacon/run"));
+        let text = dnsmasq(&full(), Path::new("/var/lib/beacon/run"), false);
         assert!(text
             .contains("interface=br-lan\ninterface=br-guest\ninterface=wg0\nexcept-interface=lo"));
         assert!(text.contains("server=9.9.9.9\nserver=1.1.1.1"));
@@ -1561,7 +1688,7 @@ mod tests {
         assert!(text.contains("conf-file=/var/lib/beacon/run/blocklist.conf"));
         assert!(text.contains("dhcp-leasefile=/var/lib/beacon/run/leases"));
         // With blocking off there is no blocklist to include.
-        assert!(!dnsmasq(&router(), Path::new("/r")).contains("conf-file="));
+        assert!(!dnsmasq(&router(), Path::new("/r"), false).contains("conf-file="));
     }
 
     #[test]
@@ -1571,7 +1698,7 @@ mod tests {
         let mut other = config.rule_for("aa:bb:cc:00:11:33").unwrap().clone();
         other.mac = "a6:00:00:00:00:01".into();
         config.devices.push(other);
-        let text = dnsmasq(&config, Path::new("/r"));
+        let text = dnsmasq(&config, Path::new("/r"), false);
         assert!(text.contains("dhcp-host=aa:bb:cc:00:11:33,a6:00:00:00:00:01,192.168.1.42\n"));
         assert_eq!(text.matches("dhcp-host=").count(), 1);
     }
@@ -1584,7 +1711,7 @@ mod tests {
             ip: "192.168.1.9".into(),
         };
         config.dns.records = vec![record("nas.lan"), record("*.box")];
-        let text = dnsmasq(&config, Path::new("/r"));
+        let text = dnsmasq(&config, Path::new("/r"), false);
         assert!(text.contains("host-record=nas.lan,192.168.1.9\n"));
         assert!(text.contains("address=/box/192.168.1.9\n"));
         assert!(!text.contains("*"));
@@ -1652,7 +1779,7 @@ mod tests {
         let lan = text("10-beacon-lan.network");
         assert!(lan.contains("Address=10.10.10.254/24"));
         assert!(lan.contains("Gateway=10.10.10.1"));
-        let dns = dnsmasq(&config, Path::new("/r"));
+        let dns = dnsmasq(&config, Path::new("/r"), false);
         assert!(dns.contains("dhcp-range=set:home,10.10.10.50,10.10.10.240"));
         assert!(dns.contains("option:router,10.10.10.254"));
         let nft = nftables(&config);
@@ -1675,5 +1802,116 @@ mod tests {
         assert!(br.contains("oifname \"enp1s0\" ether saddr set 52:78:c1:5b:23:96"));
         assert!(br.contains("ip saddr != { 0.0.0.0, 10.10.10.254 }"));
         assert_eq!(br.matches('{').count(), br.matches('}').count());
+    }
+
+    /// A router that sends everything through a server.
+    fn tunnelled() -> Config {
+        let mut config = router();
+        config.tunnel.enabled = true;
+        config
+    }
+
+    #[test]
+    fn without_a_remote_server_nothing_is_marked() {
+        let text = nftables(&router());
+        assert!(!text.contains(tunnel::MARK) && !text.contains(TUNNEL_IFACE));
+        assert_eq!(all(&router(), Path::new("/r")).tunnel, None);
+    }
+
+    #[test]
+    fn what_goes_to_the_remote_server_cannot_leave_another_way() {
+        let mut config = tunnelled();
+        config.vpn.enabled = true;
+        config.routes = vec![Route {
+            id: 1,
+            dest: "10.20.0.0/16".into(),
+            via: "192.168.1.2".into(),
+            enabled: true,
+        }];
+        let text = nftables(&config);
+        assert!(text.contains("iifname \"br-lan\" meta mark set 0xbea"));
+        assert!(text.contains("iifname \"wg0\" meta mark set 0xbea"));
+        assert!(text.contains("ip daddr 10.20.0.0/16 return"));
+        // Before anything is accepted, open connections included.
+        let refuse = text
+            .find("\t\tmeta mark 0xbea oifname \"enp1s0\" reject")
+            .unwrap();
+        let forward = text.find("chain forward").unwrap();
+        let accept = forward + text[forward..].find("accept\n\t\tct state invalid").unwrap();
+        assert!(forward < refuse && refuse < accept);
+
+        config.tunnel.fallback = Fallback::Direct;
+        let text = nftables(&config);
+        assert!(!text.contains("\t\tmeta mark 0xbea oifname"));
+        assert!(text.contains("meta nfproto ipv6 meta mark 0xbea oifname \"enp1s0\" reject"));
+    }
+
+    #[test]
+    fn only_chosen_devices_are_marked_when_asked() {
+        let mut config = tunnelled();
+        config.tunnel.who = TunnelUse::Chosen;
+        assert!(nftables(&config).contains("set tunnelled {\n\t\ttype ether_addr\n\t}"));
+        config.rule_mut("aa:bb:cc:dd:ee:ff").tunnel = true;
+        let text = nftables(&config);
+        assert!(text.contains("elements = { aa:bb:cc:dd:ee:ff }"));
+        assert!(text.contains("iifname \"br-lan\" ether saddr @tunnelled meta mark set 0xbea"));
+        assert!(!text.contains("iifname \"br-lan\" meta mark set"));
+    }
+
+    #[test]
+    fn rules_about_the_internet_hold_for_the_remote_server_too() {
+        let mut config = tunnelled();
+        config.firewall.rules = vec![Rule {
+            id: 1,
+            name: "Camera stays home".into(),
+            action: Action::Drop,
+            from: Zone::Home,
+            to: Zone::Internet,
+            source: "192.168.1.80".into(),
+            enabled: true,
+            ..Rule::default()
+        }];
+        let text = nftables(&config);
+        let both = "{ \"enp1s0\", \"beacon-tun\" }";
+        for line in [
+            "ether saddr @blocked oifname \"beacon-tun\" reject".to_owned(),
+            "ether saddr @paused oifname \"beacon-tun\" reject".to_owned(),
+            "iifname { \"br-lan\" } oifname \"beacon-tun\" jump limit_up".to_owned(),
+            "iifname \"beacon-tun\" meta mark set meta mark | 0x01000000".to_owned(),
+            format!("iifname \"br-lan\" oifname {both} ip saddr 192.168.1.80 drop"),
+            format!("iifname {both} jump from_internet"),
+            format!("iifname {both} counter name wan_dropped drop"),
+        ] {
+            assert!(text.contains(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn in_a_shared_subnet_only_the_homes_own_traffic_goes_to_the_remote_server() {
+        let mut config = tunnelled();
+        config.wan.mode = WanMode::Shared;
+        config.wan.ipv6 = false;
+        config.wan.gateway = "192.168.1.254".into();
+        config.vpn.enabled = true;
+        let text = nftables(&config);
+        // The modem's side comes in on the same bridge, port forwards too.
+        assert!(text.contains("iifname \"br-lan\" ip saddr 192.168.1.0/24 meta mark set 0xbea"));
+        // What the VPN sends to a device at home leaves by that bridge.
+        assert!(text.contains(
+            "\t\tmeta mark 0xbea oifname \"br-lan\" ip daddr != 192.168.1.0/24 reject"
+        ));
+        assert!(text.contains("iifname \"beacon-tun\" jump from_internet"));
+        assert!(!text.contains("\"br-lan\" jump from_internet"));
+        config.tunnel.fallback = Fallback::Direct;
+        assert!(!nftables(&config).contains("meta mark 0xbea oifname"));
+    }
+
+    #[test]
+    fn names_are_looked_up_through_the_server_when_asked() {
+        let far = dnsmasq(&tunnelled(), Path::new("/r"), true);
+        assert!(far.contains("server=127.0.0.1#5383\n") && !far.contains("server=9.9.9.9"));
+        let all = all(&tunnelled(), Path::new("/r"));
+        assert_eq!(all.dnsmasq, far);
+        assert!(all.tunnel.unwrap().contains(TUNNEL_IFACE));
     }
 }
