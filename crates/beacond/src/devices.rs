@@ -353,6 +353,10 @@ impl Registry {
         for host in hosts {
             let (key, fresh) = match self.owner_of(host) {
                 Some(key) => (key, false),
+                // A lease outlives a visit. Someone who has not been here
+                // since Beacon looks, or who was just forgotten, has not
+                // joined.
+                None if !host.online && !settling => continue,
                 None => {
                     let stored = Stored {
                         mac: host.mac.clone(),
@@ -888,5 +892,19 @@ mod tests {
         let mut left = keys(&registry);
         left.sort();
         assert_eq!(left, [factory, named, ruled]);
+    }
+
+    #[test]
+    fn a_forgotten_device_does_not_join_again_from_its_lease() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(TV, "tv", 0)], 100, 2.0, true);
+        let mut away = host(TV, "tv", 0);
+        away.online = false;
+        registry.update(&[away.clone()], 200, 2.0, false);
+        assert!(registry.forget(TV));
+        let update = registry.update(&[away], 202, 2.0, false);
+        assert!(update.joined.is_empty() && registry.known.is_empty());
+        let update = registry.update(&[host(TV, "tv", 0)], 300, 2.0, false);
+        assert_eq!(update.joined, ["tv"]);
     }
 }

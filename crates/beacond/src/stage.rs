@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use beacon_proto::net::{Config, ServerMsg, Staged};
+use beacon_proto::net::{Config, ServerMsg, Staged, KEY_KEPT};
 
 use crate::db::Store;
 use crate::{blocklist, demo, keys, validate, Shared};
@@ -51,9 +51,12 @@ fn confirm_time() -> Duration {
 impl Stage {
     pub fn load(db: &crate::db::Db, demo: bool) -> Stage {
         let read = |key: &str| {
-            db.get(key)
-                .and_then(|json| serde_json::from_str::<Config>(&json).ok())
-                .and_then(|config| validate::check(config).ok())
+            let json = db.get(key)?;
+            serde_json::from_str::<Config>(&json)
+                .map_err(|e| e.to_string())
+                .and_then(validate::check)
+                .map_err(|e| beacon_kit::log!("the saved settings ({key}) cannot be used: {e}"))
+                .ok()
         };
         let applied = read(APPLIED_KEY).unwrap_or_else(|| {
             if demo {
@@ -86,9 +89,12 @@ impl Stage {
     }
 }
 
-/// The server's WireGuard key stays on the server.
+/// The WireGuard key and the SSH key stay on the server.
 fn redact(mut config: Config) -> Config {
     config.vpn.private_key.clear();
+    if !config.tunnel.private_key.is_empty() {
+        config.tunnel.private_key = KEY_KEPT.into();
+    }
     config
 }
 
@@ -130,7 +136,11 @@ pub fn set_draft(shared: &Shared, mut config: Config) -> Result<(), String> {
             config.vpn.private_key = keys::pair().0;
         }
         config.vpn.public_key = keys::public_of(&config.vpn.private_key).unwrap_or_default();
+        if config.tunnel.private_key == KEY_KEPT {
+            config.tunnel.private_key = stage.draft.tunnel.private_key.clone();
+        }
         let config = validate::check(config)?;
+        validate::conflicts(&config)?;
         let json = serde_json::to_string(&config).expect("configurations serialise");
         if !shared.db.set(DRAFT_KEY, &json) {
             return Err("The change was not saved: the database could not be written.".into());
@@ -296,12 +306,14 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
         if let Some(path) = &shared.config_file {
             crate::config_file::write(path, &stage.applied)?;
         }
+        let json = serde_json::to_string(&stage.applied).expect("configurations serialise");
+        if !shared.db.set(APPLIED_KEY, &json) {
+            return Err("The settings were not kept: the database could not be written. Check that the disk is not full.".into());
+        }
         let pending = stage
             .pending
             .take()
             .ok_or("There is nothing waiting to be kept.")?;
-        let json = serde_json::to_string(&stage.applied).expect("configurations serialise");
-        shared.db.set(APPLIED_KEY, &json);
         shared
             .db
             .add_revision(beacon_kit::now(), &pending.note, &json);

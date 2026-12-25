@@ -1,7 +1,7 @@
 //! What the network is doing, read from the kernel and the programs Beacon
 //! runs. The parsers are pure; `Real::observe` in `system` feeds them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use beacon_proto::net::{Link, Medium};
 use serde_json::Value;
@@ -139,6 +139,25 @@ pub fn parse_leases(text: &str) -> Vec<Lease> {
             (mac.len() == 17 && ip.contains('.')).then_some(Lease { mac, ip, name, client_id })
         })
         .collect()
+}
+
+/// The entry that says where each device is now, out of the kernel's list
+/// (`neighbours`, on the home side). A device that changed its address has
+/// an entry for each for a while: one that is present counts before one that
+/// is not, then the leased one, or else always the same one.
+pub fn current<'a>(neighbours: &[&'a Neighbour], leases: &[Lease]) -> Vec<&'a Neighbour> {
+    let mut best: BTreeMap<&str, (_, &Neighbour)> = BTreeMap::new();
+    for &n in neighbours {
+        let leased = leases.iter().any(|l| l.mac == n.mac && l.ip == n.ip);
+        let rank = (!n.present, !leased, n.ip.parse::<std::net::Ipv4Addr>().ok());
+        match best.get(n.mac.as_str()) {
+            Some((other, _)) if *other <= rank => {}
+            _ => {
+                best.insert(&n.mac, (rank, n));
+            }
+        }
+    }
+    best.into_values().map(|(_, n)| n).collect()
 }
 
 /// `iw dev <card> station dump`: hardware address and signal in dBm.
@@ -340,5 +359,39 @@ mod tests {
         let text = "64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.4 ms\n";
         assert_eq!(parse_ping(text), Some(12.4));
         assert_eq!(parse_ping("100% packet loss"), None);
+    }
+
+    #[test]
+    fn a_device_is_where_it_is_now_whatever_addresses_it_had() {
+        let near = |ip: &str, present| Neighbour {
+            mac: "a".into(),
+            ip: ip.into(),
+            dev: "br-lan".into(),
+            present,
+        };
+        let lease = |ip: &str| {
+            vec![Lease {
+                mac: "a".into(),
+                ip: ip.into(),
+                name: String::new(),
+                client_id: String::new(),
+            }]
+        };
+        let seen = |entries: [Neighbour; 2], leases: &[Lease]| {
+            let found = current(&entries.iter().collect::<Vec<_>>(), leases);
+            assert_eq!(found.len(), 1);
+            (found[0].ip.clone(), found[0].present)
+        };
+        let is = |ip: &str| (ip.to_owned(), true);
+        // The address it left does not make it away, in either order.
+        assert_eq!(seen([near("10.0.0.9", false), near("10.0.0.100", true)], &[]), is("10.0.0.100"));
+        assert_eq!(seen([near("10.0.0.100", true), near("10.0.0.9", false)], &[]), is("10.0.0.100"));
+        // The leased one wins, or else always the same one.
+        let both = || [near("10.0.0.100", true), near("10.0.0.9", true)];
+        assert_eq!(seen(both(), &lease("10.0.0.100")), is("10.0.0.100"));
+        assert_eq!(seen(both(), &[]), is("10.0.0.9"));
+        // A lease it does not use says nothing.
+        let used = [near("10.0.0.9", true), near("10.0.0.100", false)];
+        assert_eq!(seen(used, &lease("10.0.0.100")), is("10.0.0.9"));
     }
 }
