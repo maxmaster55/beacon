@@ -88,6 +88,7 @@ pub fn Backup() -> impl IntoView {
                 <FileButton label="Wi-Fi (hostapd)" kind=FileKind::Hostapd draft=true />
                 <FileButton label="Network ports (systemd-networkd)" kind=FileKind::Networkd draft=true />
                 <FileButton label="VPN (WireGuard)" kind=FileKind::Wireguard draft=true />
+                <FileButton label="Remote server (sing-box)" kind=FileKind::Tunnel draft=true />
             </div>
         </Panel>
         <Panel title="Earlier versions">

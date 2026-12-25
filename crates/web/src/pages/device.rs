@@ -6,7 +6,7 @@ use leptos::html;
 use leptos::prelude::*;
 
 use crate::fmt;
-use crate::pages::devices::{ago, icon_for, medium_word, toggle_block};
+use crate::pages::devices::{ago, icon_for, medium_word, signal, toggle_block};
 use crate::pages::firewall::forward_sheet;
 use crate::route::go;
 use crate::store::store;
@@ -337,7 +337,7 @@ fn Facts(device: Memo<Option<beacon_proto::net::Device>>) -> impl IntoView {
                 .map(|f| format!("{} ({})", f.port, f.name))
                 .collect()
         });
-        let signal = d.signal_dbm.map(|dbm| format!(", signal {dbm} dBm")).unwrap_or_default();
+        let signal = d.signal_dbm.map(|dbm| format!(", {} signal ({dbm} dBm)", signal(dbm).1)).unwrap_or_default();
         vec![
             ("Address", d.ip.clone(), false),
             ("Hardware address", d.mac.clone(), true),
@@ -396,6 +396,7 @@ fn Actions(#[prop(into)] mac: Signal<String>, device: Memo<Option<beacon_proto::
     view! {
         <div class="actions" id="device-actions">
             <button class="more" type="button" data-act="wake" on:click=move |_| store.request(ClientMsg::Wake { mac: mac.get_untracked() })>
+                <Icon name="power" />
                 "Wake it up"
             </button>
             <button
@@ -407,10 +408,11 @@ fn Actions(#[prop(into)] mac: Signal<String>, device: Memo<Option<beacon_proto::
                     forward_sheet(None, ip);
                 }
             >
+                <Icon name="arrow-right" />
                 "Forward a port"
             </button>
             <Show when=move || device.with(|d| d.as_ref().is_some_and(|d| !d.online))>
-                <button class="more danger" type="button" data-act="forget" on:click=forget>"Forget"</button>
+                <button class="more danger" type="button" data-act="forget" on:click=forget><Icon name="trash-2" />"Forget"</button>
             </Show>
         </div>
     }

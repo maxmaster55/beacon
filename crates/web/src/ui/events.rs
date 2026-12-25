@@ -31,7 +31,8 @@ fn mood_for(text: &str) -> Mood {
     }
 }
 
-/// The events, newest first; at most `limit` of them when given.
+/// The events, newest first; at most `limit` of them when given. The full
+/// list is under one heading a day; a short one gives each its day instead.
 #[component]
 pub fn EventList(id: &'static str, #[prop(optional)] limit: Option<usize>, empty_id: &'static str) -> impl IntoView {
     let store = store();
@@ -46,14 +47,27 @@ pub fn EventList(id: &'static str, #[prop(optional)] limit: Option<usize>, empty
                 .collect::<Vec<_>>()
         })
     };
+    // The newest event of each day carries that day's heading.
+    let heading = move |event: &LogEvent| {
+        let day = fmt::day(event.time);
+        let first = store.events.with(|events| {
+            events.iter().rev().find(|e| fmt::day(e.time) == day).is_some_and(|e| *e == *event)
+        });
+        (limit.is_none() && first).then_some(day)
+    };
     let none = move || store.events.with(|e| e.is_empty());
     view! {
         <div class="events" id=id hidden=none>
             <For each=shown key=|e: &LogEvent| (e.time, e.text.clone()) let:event>
+                {
+                    let event = event.clone();
+                    let day = Memo::new(move |_| heading(&event));
+                    move || day.get().map(|day| view! { <h2 class="event-day">{day}</h2> })
+                }
                 <div class="event">
                     <span class="event-mark"><MascotStill mood=mood_for(&event.text) /></span>
                     <span class="event-text">{event.text.clone()}</span>
-                    <time class="event-time">{fmt::clock(event.time)}</time>
+                    <time class="event-time">{if limit.is_some() { fmt::when(event.time) } else { fmt::clock(event.time) }}</time>
                 </div>
             </For>
         </div>

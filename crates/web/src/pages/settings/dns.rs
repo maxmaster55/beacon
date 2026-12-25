@@ -26,9 +26,9 @@ pub fn Dns() -> impl IntoView {
             if stats.listed == 0 {
                 "The lists are fetched once this is applied.".to_owned()
             } else if stats.lists_updated == 0 {
-                format!("{} names on the lists.", stats.listed)
+                format!("{} names on the lists.", fmt::count(stats.listed))
             } else {
-                format!("{} names on the lists, fetched {}.", stats.listed, fmt::day_time(stats.lists_updated))
+                format!("{} names on the lists, fetched {}.", fmt::count(stats.listed), fmt::day_time(stats.lists_updated))
             }
         })
     };
@@ -57,7 +57,7 @@ pub fn Dns() -> impl IntoView {
     };
     let records = move || store.draft.with(|d| d.dns.records.iter().cloned().enumerate().collect::<Vec<_>>());
     view! {
-        <Panel title="DNS and blocking" tag=move || format!("{} lookups today", store.snap.with(|s| s.dns.queries))>
+        <Panel title="DNS and blocking" tag=move || format!("{} lookups today", store.snap.with(|s| fmt::count(s.dns.queries)))>
             <ListField
                 label="Look names up at"
                 hint="Addresses, such as 9.9.9.9 (Quad9), 1.1.1.1 (Cloudflare) or 8.8.8.8 (Google)."

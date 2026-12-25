@@ -60,10 +60,30 @@ fn series(metric: Metric, points: &[HistoryPoint]) -> (Vec<(&'static str, Vec<f6
     }
 }
 
+/// The chart's place on the page: drawn at the width it has, its labels
+/// stay readable on a phone.
+fn width() -> i32 {
+    document()
+        .get_element_by_id("hist-chart")
+        .and_then(|chart| chart.parent_element())
+        // The panel's own padding is not the chart's to use.
+        .map_or(960, |panel| panel.client_width() - 40)
+        .clamp(280, 1440)
+}
+
+/// The figures a chart is read for: where its line ends, its average and
+/// its peak.
+fn figures(values: &[f64]) -> Option<[(&'static str, f64); 3]> {
+    let latest = *values.last()?;
+    let average = values.iter().sum::<f64>() / values.len() as f64;
+    let peak = values.iter().copied().fold(f64::MIN, f64::max);
+    Some([("Latest", latest), ("Average", average), ("Peak", peak)])
+}
+
 struct Drawn {
     chart: AnimatedChart,
     /// What it was built for; a change means building it again.
-    built_for: (Metric, Range, usize),
+    built_for: (Metric, Range, usize, i32),
 }
 
 #[component]
@@ -122,7 +142,8 @@ pub fn HistoryChart(#[prop(into)] metric: Signal<Metric>) -> impl IntoView {
                     return;
                 }
                 let (lines, unit) = series(metric, points);
-                let key = (metric, range, points.len());
+                let width = width();
+                let key = (metric, range, points.len(), width);
                 let mut slot = drawn.borrow_mut();
                 match slot.as_mut() {
                     Some(d) if d.built_for == key => {
@@ -133,7 +154,8 @@ pub fn HistoryChart(#[prop(into)] metric: Signal<Metric>) -> impl IntoView {
                     _ => {
                         // A few time labels along the bottom; the rest stay blank.
                         let count = points.len();
-                        let step = (count / X_LABELS).max(1);
+                        let shown = if width < 600 { X_LABELS / 2 } else { X_LABELS };
+                        let step = (count / shown).max(1);
                         let labels: Vec<String> = points
                             .iter()
                             .enumerate()
@@ -144,7 +166,7 @@ pub fn HistoryChart(#[prop(into)] metric: Signal<Metric>) -> impl IntoView {
                             })
                             .collect();
                         let mut chart = Chart::area()
-                            .size(960.0, 240.0)
+                            .size(f64::from(width), if width < 600 { 200.0 } else { 240.0 })
                             .smooth(true)
                             .legend(lines.len() > 1)
                             .unit(unit)
@@ -168,7 +190,21 @@ pub fn HistoryChart(#[prop(into)] metric: Signal<Metric>) -> impl IntoView {
         }
     });
 
+    let read = move || {
+        store.history.with(|points| {
+            let (lines, unit) = series(metric.get(), points);
+            figures(&lines[0].1)
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| {
+                    view! { <div><dt>{name}</dt><dd>{format!("{value:.0}")}<small>{unit.trim()}</small></dd></div> }
+                })
+                .collect_view()
+        })
+    };
+
     view! {
+        <dl class="figures" id="hist-figures" hidden=move || too_few.get()>{read}</dl>
         <div class="chart" id="hist-chart" role="img" aria-label="History chart" hidden=move || too_few.get() inner_html=move || svg.get()></div>
         <p class="empty" id="hist-empty" hidden=move || !too_few.get()>
             "History builds up while Beacon runs. Check back in a few minutes."

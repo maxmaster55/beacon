@@ -5,6 +5,8 @@ use beacon_proto::net::{Action, ClientMsg, FileKind, Forward, Proto, Rule, Zone}
 use leptos::html;
 use leptos::prelude::*;
 
+use crate::fmt;
+use crate::pages::devices::{icon_for, shape_of};
 use crate::store::store;
 use crate::ui::sheet::{read, read_select, SheetSelect, SheetText};
 use crate::ui::{pairs, word, Blob, Icon, Stat, Switch, Tag};
@@ -56,7 +58,7 @@ pub fn Firewall() -> impl IntoView {
             <section class="stats enter" style="--i:1" aria-label="Firewall today">
                 <Stat tone="s1 short" label="Dropped from the internet today">
                     <div class="stat-num">
-                        <span id="fw-dropped">{move || store.snap.with(|s| s.firewall.dropped)}</span>
+                        <span id="fw-dropped">{move || store.snap.with(|s| fmt::count(s.firewall.dropped))}</span>
                         <small>"packets"</small>
                     </div>
                 </Stat>
@@ -67,7 +69,7 @@ pub fn Firewall() -> impl IntoView {
                     </div>
                 </Stat>
                 <Stat tone="s3 short" label="Connections right now">
-                    <div class="stat-num"><span id="fw-conns">{move || store.snap.with(|s| s.firewall.connections)}</span></div>
+                    <div class="stat-num"><span id="fw-conns">{move || store.snap.with(|s| fmt::count(s.firewall.connections))}</span></div>
                 </Stat>
             </section>
             <Forwards />
@@ -132,15 +134,31 @@ fn ForwardRow(id: u32, #[prop(into)] index: Signal<usize>) -> impl IntoView {
         store.staged.with(|s| s.applied.firewall.forwards.iter().find(|f| f.id == id) != Some(&now))
     });
     let enabled = Memo::new(move |_| forward.with(|f| f.enabled));
+    // The device it leads to, in its own shape and with its own icon.
+    let target = Memo::new(move |_| {
+        let to = forward.with(|f| f.to.clone());
+        store.snap.with(|s| s.devices.iter().find(|d| d.ip == to).map(|d| (d.mac.clone(), d.kind.clone())))
+    });
+    let shape = Signal::derive(move || target.with(|t| t.as_ref().map_or(0, |(mac, _)| shape_of(mac))));
+    let icon = Signal::derive(move || target.with(|t| icon_for(t.as_ref().map_or("", |(_, kind)| kind))));
     let path = move || format!("firewall.forwards.{}.enabled", index.get());
     view! {
         <div class="item">
-            <Blob index=index lively=enabled icon="arrow-right" />
+            <Blob index=shape lively=enabled icon=icon />
             <span class="grow">
                 <b>{move || forward.with(|f| f.name.clone())}</b>
                 <span class="sub">
-                    {move || forward.with(|f| format!("Internet port {} to {}, port {}", f.port, who(&f.to), f.to_port))}
+                    {move || forward.with(|f| format!("To {}", who(&f.to)))}
                 </span>
+            </span>
+            <span
+                class="route"
+                role="img"
+                aria-label=move || forward.with(|f| format!("Internet port {} to port {}", f.port, f.to_port))
+            >
+                {move || forward.with(|f| f.port)}
+                <Icon name="arrow-right" />
+                {move || forward.with(|f| f.to_port)}
             </span>
             <Show when=move || pending.get()>
                 <Tag text="Not applied yet" kind="new" />

@@ -47,8 +47,8 @@ pub fn Tag(#[prop(into)] text: TextProp, #[prop(optional, into)] kind: Signal<&'
     view! { <span class=move || format!("tag {}", kind.get())>{move || text.get()}</span> }
 }
 
-/// The shape and colour behind a row's icon. Rows cycle through four
-/// shapes; one that is off or away is grey.
+/// The shape and colour behind a row's icon, one of four; one that is off
+/// or away is grey.
 #[component]
 pub fn Blob(
     #[prop(into)] index: Signal<usize>,

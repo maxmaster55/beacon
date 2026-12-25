@@ -55,6 +55,21 @@ pub fn medium_word(device: &Device) -> &'static str {
     }
 }
 
+/// Which of the four shapes a device has: the same wherever it is listed.
+pub fn shape_of(mac: &str) -> usize {
+    let sum = mac.bytes().fold(7usize, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
+    (sum >> 3) % 4
+}
+
+/// A Wi-Fi signal as bars out of three, and in a word.
+pub fn signal(dbm: i32) -> (u8, &'static str) {
+    match dbm {
+        -60.. => (3, "strong"),
+        -72..=-61 => (2, "fair"),
+        _ => (1, "weak"),
+    }
+}
+
 pub fn wireless(device: &Device) -> bool {
     matches!(device.medium, Medium::Wifi2 | Medium::Wifi5)
 }
@@ -140,11 +155,41 @@ pub fn Devices() -> impl IntoView {
     });
     let sorts: Vec<(String, String)> = SORTS.iter().map(|(id, label)| ((*id).to_owned(), (*label).to_owned())).collect();
     let none_known = move || store.snap.with(|s| s.devices.is_empty());
+    let count = move || {
+        store.snap.with(|s| {
+            let online = s.devices.iter().filter(|d| d.online).count();
+            match s.devices.len() - online {
+                0 => format!("{online} online"),
+                away => format!("{online} online · {away} away"),
+            }
+        })
+    };
+    // By name, those at home come first; each part has a heading when there
+    // are both. The other orders mix them.
+    let heading = move |mac: &str| {
+        if sort.with(|s| s != "name") {
+            return None;
+        }
+        store.snap.with(|snap| {
+            shown.with(|list| {
+                let online = |mac: &str| snap.devices.iter().any(|d| d.mac == mac && d.online);
+                let first_away = list.iter().position(|m| !online(m)).filter(|at| *at > 0)?;
+                match list.iter().position(|m| m == mac)? {
+                    0 => Some("At home"),
+                    at if at == first_away => Some("Away"),
+                    _ => None,
+                }
+            })
+        })
+    };
     motion::FlipGroup::watch("dev-list", "data-device");
     view! {
         <div class="page" data-page="devices">
             <div class="apps-head enter">
-                <h1>"Devices"</h1>
+                <div class="head-title">
+                    <h1>"Devices"</h1>
+                    <p id="dev-count" hidden=none_known>{count}</p>
+                </div>
                 <label class="search-box">
                     <span class="sr">"Search devices"</span>
                     <input
@@ -176,11 +221,14 @@ pub fn Devices() -> impl IntoView {
                 <div class="list" id="dev-list">
                     <For each=move || shown.get() key=|mac| mac.clone() let:mac>
                         {
-                            let index = Signal::derive({
+                            let heading = Memo::new({
                                 let mac = mac.clone();
-                                move || shown.with(|s| s.iter().position(|m| *m == mac).unwrap_or(0))
+                                move |_| heading(&mac)
                             });
-                            view! { <DeviceRow mac=mac index=index sort=sort /> }
+                            view! {
+                                {move || heading.get().map(|text| view! { <h2 class="list-head">{text}</h2> })}
+                                <DeviceRow mac=mac sort=sort />
+                            }
                         }
                     </For>
                 </div>
@@ -199,7 +247,7 @@ pub fn Devices() -> impl IntoView {
 }
 
 #[component]
-fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>, #[prop(into)] sort: Signal<String>) -> impl IntoView {
+fn DeviceRow(mac: String, #[prop(into)] sort: Signal<String>) -> impl IntoView {
     let store = store();
     let device = Memo::new({
         let mac = mac.clone();
@@ -228,7 +276,7 @@ fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>, #[prop(into)] sort
     view! {
         <div class="item" data-device=mac.clone()>
             <Blob
-                index=index
+                index=shape_of(&mac)
                 lively=Signal::derive(move || online() && !is_blocked.get())
                 icon=Signal::derive(move || device.with(|d| icon_for(&d.kind)))
             />
@@ -248,7 +296,7 @@ fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>, #[prop(into)] sort
             <Show when=move || device.with(|d| d.held == Held::Slowed)>
                 <Tag text="Slowed" />
             </Show>
-            <Tag text=move || device.with(medium_word).to_owned() />
+            <MediumTag device=device />
             <span class="rate">
                 {move || {
                     device.with(|d| match sort.get().as_str() {
@@ -267,5 +315,25 @@ fn DeviceRow(mac: String, #[prop(into)] index: Signal<usize>, #[prop(into)] sort
                 attr:data-mac=mac.clone()
             />
         </div>
+    }
+}
+
+/// How a device is connected. On Wi-Fi it carries signal bars.
+#[component]
+fn MediumTag(device: Memo<Device>) -> impl IntoView {
+    let level = Memo::new(move |_| device.with(|d| d.signal_dbm.filter(|_| d.online && wireless(d)).map(signal)));
+    view! {
+        <span class="tag">
+            {move || {
+                level.get().map(|(bars, word)| {
+                    view! {
+                        <span class="signal" data-bars=bars.to_string() role="img" aria-label=format!("Signal {word}") title=format!("Signal {word}")>
+                            <i></i><i></i><i></i>
+                        </span>
+                    }
+                })
+            }}
+            {move || device.with(medium_word)}
+        </span>
     }
 }

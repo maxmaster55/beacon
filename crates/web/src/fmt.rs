@@ -26,7 +26,9 @@ pub fn gb(amount: u64) -> String {
 /// A size on its own, in whichever unit reads best: "812 KB", "1.4 GB".
 pub fn size(amount: u64) -> String {
     let amount = amount as f64;
-    if amount >= GB {
+    if amount >= 1024.0 * GB {
+        format!("{:.1} TB", amount / (1024.0 * GB))
+    } else if amount >= GB {
         format!("{:.1} GB", amount / GB)
     } else if amount >= MB {
         format!("{:.0} MB", amount / MB)
@@ -35,6 +37,19 @@ pub fn size(amount: u64) -> String {
     } else {
         format!("{amount:.0} B")
     }
+}
+
+/// A whole number with its thousands apart: "214,880".
+pub fn count(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Bytes per second as a network speed in bits.
@@ -84,6 +99,16 @@ pub fn day(unix_seconds: u64) -> String {
 /// A Unix time as a local day and time: "14 Nov 21:04".
 pub fn day_time(unix_seconds: u64) -> String {
     format!("{} {}", day(unix_seconds), clock(unix_seconds))
+}
+
+/// When something happened: the time if that was today, else the day too.
+pub fn when(unix_seconds: u64) -> String {
+    let now = js_sys::Date::now() as u64 / 1000;
+    if day(now) == day(unix_seconds) {
+        clock(unix_seconds)
+    } else {
+        day_time(unix_seconds)
+    }
 }
 
 /// A Unix time as a short local weekday: "Sat".
