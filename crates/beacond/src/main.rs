@@ -20,6 +20,7 @@ mod render;
 mod stage;
 mod system;
 mod tunnel;
+mod update;
 mod usage;
 mod validate;
 mod watch;
@@ -74,6 +75,7 @@ pub struct Shared {
     /// Held while a remote server is being tried out.
     pub testing: tokio::sync::Mutex<()>,
     pub lists_changed: tokio::sync::Notify,
+    pub updates: update::Updates,
     /// Generated files, leases and the DNS log.
     pub run: PathBuf,
     /// Optional file kept in sync with confirmed UI/headless settings.
@@ -135,6 +137,7 @@ beacond [options]
                  or SIGUSR1 for 60 seconds, otherwise they roll back
   --check-config FILE  validate a JSON settings file without applying it
   --export-config FILE export the kept settings as private JSON, then exit
+  --version      print the version, and exit
 
 Changing the network needs root. Without it, beacond shows the network
 but applies nothing.";
@@ -168,6 +171,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--export-config" => args.export = Some(value("a file")?.into()),
             "--demo" => args.demo = true,
+            "--version" => {
+                println!("beacond {}", update::current());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 std::process::exit(0);
@@ -342,6 +349,7 @@ async fn main() {
         tunnel: Mutex::default(),
         testing: tokio::sync::Mutex::default(),
         lists_changed: tokio::sync::Notify::new(),
+        updates: update::Updates::new(&data, &args.web),
         run,
         config_file: config_path,
         lists: data.join("lists"),
@@ -413,6 +421,7 @@ async fn main() {
     tokio::spawn(watch::lists_loop(shared.clone()));
     tokio::spawn(watch::ddns_loop(shared.clone()));
     tokio::spawn(provider::login_loop(shared.clone()));
+    tokio::spawn(update::check_loop(shared.clone()));
 
     let router = Router::new()
         .route("/ws", get(ws::upgrade))

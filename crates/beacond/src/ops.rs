@@ -9,7 +9,7 @@ use beacon_proto::Level;
 
 use crate::db::Store;
 use crate::validate::{mac_norm, name_ok, vpn_net};
-use crate::{budget, keys, provider, render, stage, tunnel, watch, Shared, NOTIFY_KEY};
+use crate::{budget, keys, provider, render, stage, tunnel, update, watch, Shared, NOTIFY_KEY};
 
 fn notice(text: impl Into<String>) -> Vec<ServerMsg> {
     vec![ServerMsg::Notice { text: text.into() }]
@@ -149,6 +149,12 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
             budget::clear_reading(shared);
             Ok(notice("The data budget follows Beacon's own count again."))
         }
+        ClientMsg::Release => Ok(vec![ServerMsg::Release(shared.updates.known())]),
+        ClientMsg::CheckRelease => {
+            update::check_now(shared);
+            Ok(Vec::new())
+        }
+        ClientMsg::InstallRelease => update::install_now(shared).await.map(|()| Vec::new()),
     }
 }
 

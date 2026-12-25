@@ -32,6 +32,16 @@ or a check in `scripts/check-*.py`) for the behaviour it changes.
 - When a WebSocket or HTTP message changes shape, bump `VERSION` in the
   proto crate and update [docs/api.md](docs/api.md).
 
+## Releases
+
+1. Raise the version in `Cargo.toml`, run `cargo update --workspace`, and
+   merge that.
+2. Run `sh scripts/release.sh` on that commit. The top of the script says
+   what it needs.
+3. Make a GitHub release tagged `v` and the version, with both files from
+   `dist/`. Every installed Beacon offers it within a day, unless it is
+   marked as a pre-release.
+
 ## Licence
 
 By contributing you agree your work is released under the project's

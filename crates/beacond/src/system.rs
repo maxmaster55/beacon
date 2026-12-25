@@ -667,8 +667,18 @@ impl Real {
             let _ = std::fs::remove_file("/etc/NetworkManager/conf.d/90-beacon-router.conf");
             let _ = output("nmcli", &["general", "reload", "conf"]).await;
         }
-        output("networkctl", &["reload"]).await?;
-        log.push("networkctl reload".into());
+        // systemd-networkd need not run on a machine set up another way, and
+        // is only started for a network Beacon is to run. When it cannot be,
+        // the reload says why.
+        if active {
+            let _ = output("systemctl", &["start", "systemd-networkd.service"]).await;
+        }
+        match output("networkctl", &["reload"]).await {
+            Ok(_) => log.push("networkctl reload".into()),
+            Err(message) if active => return Err(message),
+            // Nor does it matter while there is nothing for it to run.
+            Err(_) => {}
+        }
         self.settle_ports(config, &mut log).await;
 
         if !active {

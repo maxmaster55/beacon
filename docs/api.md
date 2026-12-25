@@ -104,9 +104,10 @@ snake_case.
 
 On connect the server sends, in order:
 
-1. `hello` — `{"type":"hello","version":6,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...]}`.
+1. `hello` — `{"type":"hello","version":7,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
    `version` is `net::VERSION`; it goes up whenever a message changes shape.
-   A client should check it and say so when it does not match.
+   A client should check it and say so when it does not match. `beacon` is
+   the server's own version.
 2. `snapshot` — the live state (see below), then again every couple of
    seconds while connected.
 3. `staged` — the saved configuration, the draft and any apply waiting to be
@@ -116,7 +117,7 @@ On connect the server sends, in order:
 
 | `type`      | Fields                                                    |
 |-------------|-----------------------------------------------------------|
-| `hello`     | `version, demo, events, jobs, notify_url, tools`          |
+| `hello`     | `version, demo, events, jobs, notify_url, tools, beacon`  |
 | `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, tunnel, alerts, budget` |
 | `staged`    | the `Staged` struct: config, draft, pending apply         |
 | `event`     | `time, app, text` — one line of the activity list          |
@@ -129,6 +130,7 @@ On connect the server sends, in order:
 | `lookups`   | `list` — recent DNS lookups                               |
 | `peer_added`| `name, config, qr_svg` — a new WireGuard peer, shown once |
 | `settings`  | `notify_url`                                              |
+| `release`   | `current, latest, ready, can_install, text` — Beacon's own version and a newer one |
 
 ### Client → server (`ClientMsg`)
 
@@ -160,6 +162,9 @@ On connect the server sends, in order:
 | `clear_reading`  |                      |                                       |
 | `release_budget` |                      | Lift budget holds until midnight      |
 | `fetch_reading`  |                      | Ask the provider now                  |
+| `release`        |                      | What is known of a newer Beacon → `release` |
+| `check_release`  |                      | Look for one on GitHub and download it → `release` as it goes |
+| `install_release`|                      | Install it and restart. The connection closes |
 
 Example:
 

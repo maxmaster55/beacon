@@ -8,19 +8,23 @@ Usage, from the project root, after `cargo build -p beacond` and
 
 Covers login, the draft, apply with its countdown, keep, the automatic
 undo, the data budget and the provider's figure, the demo's stand-in for
-a login to the provider, what survives a restart, and that the VPN key
-never leaves the server. Needs only python3.
+a login to the provider, what survives a restart, that the VPN key never
+leaves the server, and looking for a new version among pretend releases. Needs only python3.
 """
 
 import argparse
+import hashlib
+import http.server
 import importlib.util
 import json
 import os
+import platform
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,7 +67,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 6
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 7
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -348,6 +352,83 @@ def after_restart(port, cookie, before, saved):
           (closed, answered))
 
 
+class Releases(http.server.BaseHTTPRequestHandler):
+    """Pretend GitHub: `files` by path, and what was asked for."""
+    files, asked = {}, []
+
+    def do_GET(self):
+        self.asked.append(self.path)
+        body = self.files.get(self.path)
+        self.send_response(404 if body is None else 200)
+        self.end_headers()
+        self.wfile.write(body or b"")
+
+    def log_message(self, *_):
+        pass
+
+
+def updates(command, env, port):
+    """Beacon looks for a new version when asked, and keeps only one whose
+    checksum matches."""
+    github = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Releases)
+    threading.Thread(target=github.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{github.server_port}"
+    asset = f"beacon-linux-{'arm64' if platform.machine() in ('aarch64', 'arm64') else 'amd64'}.tar.gz"
+    tarball = b"not really a tarball"
+
+    def publish(*releases):
+        """Each is (tag, prerelease, whether its checksum is right)."""
+        listed = []
+        for tag, pre, good in releases:
+            for name, body in ((asset, tarball), (f"{asset}.sha256", hashlib.sha256(tarball if good else b"").hexdigest().encode())):
+                Releases.files[f"/{tag}/{name}"] = body
+            listed.append({"tag_name": tag, "draft": False, "prerelease": pre, "assets": [
+                {"name": n, "browser_download_url": f"{base_url}/{tag}/{n}"} for n in (asset, f"{asset}.sha256")]})
+        Releases.files["/releases"] = json.dumps(listed).encode()
+
+    server = subprocess.Popen(command, env={**env, "BEACON_RELEASES_URL": f"{base_url}/releases"}, stderr=subprocess.DEVNULL)
+    kept = os.path.join(command[command.index("--data") + 1], "demo", "update", "beacon.tar.gz")
+    try:
+        listening(port)
+        _, _, cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+        ws = Socket(port, cookie.split(";")[0])
+        hello = ws.of("hello")
+        ws.send({"type": "release"})
+        first = ws.of("release")
+        check("Beacon says its version, and asks nobody about others by itself", first and first["current"] == hello["beacon"]
+              and first["latest"] is None and not first["ready"] and Releases.asked == [], first)
+
+        def look():
+            ws.send({"type": "check_release"})
+            return ws.wait(lambda m: m["type"] == "release" and "Looking for" not in m["text"], 20)
+
+        publish((f"v{hello['beacon']}", False, True), ("v99.0.0", True, True))
+        found = look()
+        check("a pre-release is not offered", found and found["latest"] is None and "newest" in found["text"], found)
+        publish(("v98.0.0", False, False))
+        found = look()
+        check("a download that does not match its checksum is thrown away", found and found["latest"] == "98.0.0"
+              and not found["ready"] and "does not match" in found["text"] and not os.path.exists(kept), found)
+        publish(("v98.0.0", False, True), ("v97.0.0", False, True))
+        found = look()
+        check("the newest version is downloaded once its checksum matches", found and found["latest"] == "98.0.0"
+              and found["ready"] and open(kept, "rb").read() == tarball, found)
+        Releases.asked.clear()
+        look()
+        check("and not downloaded again", f"/v98.0.0/{asset}" not in Releases.asked, Releases.asked)
+        ws.send({"type": "install_release"})
+        error = ws.of("error")
+        check("a Beacon the installer did not set up does not replace itself", error and "not set up by the installer" in error["text"], error)
+        Releases.files.clear()
+        found = look()
+        check("a check that fails says so and keeps what was found", found and "Could not look" in found["text"]
+              and found["latest"] == "98.0.0" and found["ready"], found)
+    finally:
+        server.terminate()
+        server.wait()
+        github.shutdown()
+
+
 def listening(port, seconds=20):
     """Waits for beacond to take connections: a busy machine starts it slowly."""
     deadline = time.time() + seconds
@@ -396,6 +477,9 @@ def main():
             server = subprocess.Popen(command, stderr=log, env=env)
             listening(port)
             after_restart(port, cookie, before, saved)
+            server.terminate()
+            server.wait()
+            updates([*command[:-1], os.path.join(tmp, "updates")], env, port)
         finally:
             server.terminate()
             server.wait()

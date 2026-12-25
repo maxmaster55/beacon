@@ -1,5 +1,7 @@
-//! Password and system: the login, how the page looks, and what this is.
+//! Password and system: the login, how the page looks, updates, and what
+//! this is.
 
+use beacon_proto::net::ClientMsg;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -59,6 +61,7 @@ pub fn System() -> impl IntoView {
             <p>"Four themes, Night being the dark one. The choice is kept on this device."</p>
             <ThemePicker large=true />
         </Panel>
+        <Updates />
         <Panel title="About">
             <p>
                 {move || {
@@ -73,6 +76,61 @@ pub fn System() -> impl IntoView {
                 <button class="more" type="button" on:click=move |_| session::log_out(store)>
                     <Icon name="log-out" />
                     "Log out"
+                </button>
+            </div>
+        </Panel>
+    }
+}
+
+/// Beacon's own version, and installing a newer one.
+#[component]
+fn Updates() -> impl IntoView {
+    let store = store();
+    let release = store.release;
+    Effect::new(move |_| {
+        if store.online.get() {
+            let _ = store.send(&ClientMsg::Release);
+        }
+    });
+    let says = move || {
+        release.with(|r| {
+            if !r.text.is_empty() {
+                r.text.clone()
+            } else if r.can_install {
+                "Beacon looks for a new version once a day, and installs it when you say so.".to_owned()
+            } else {
+                String::new()
+            }
+        })
+    };
+    let install = move |_| {
+        let version = release.with_untracked(|r| r.latest.clone()).unwrap_or_default();
+        store.sheet.ask(
+            format!("Update to Beacon {version}?"),
+            "Update",
+            false,
+            || {
+                view! {
+                    <p>
+                        "Beacon restarts into the new version, and this page loads again. Devices at home can lose the internet for a few seconds, and with PPPoE or Beacon's own Wi-Fi for up to a minute."
+                    </p>
+                }
+            },
+            move || store.request(ClientMsg::InstallRelease),
+        );
+    };
+    view! {
+        <Panel title="Updates">
+            <p>
+                "This is Beacon " <span id="beacon-version">{move || release.with(|r| r.current.clone())}</span> ". "
+                <span id="release-text" role="status">{says}</span>
+            </p>
+            <div class="actions">
+                <Show when=move || release.with(|r| r.ready && r.can_install)>
+                    <button class="primary small" type="button" data-act="install-release" on:click=install>"Update"</button>
+                </Show>
+                <button class="more" type="button" data-act="check-release" on:click=move |_| store.request(ClientMsg::CheckRelease)>
+                    "Look for a new version"
                 </button>
             </div>
         </Panel>

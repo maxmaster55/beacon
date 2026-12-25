@@ -87,6 +87,11 @@ impl Stage {
     pub fn kept(&self) -> &Config {
         self.pending.as_ref().map_or(&self.applied, |p| &p.previous)
     }
+
+    /// Whether something was applied that nobody has kept yet.
+    pub fn waits_for_keep(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 /// The WireGuard key and the SSH key stay on the server.

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -1074,6 +1074,21 @@ pub enum Probe {
     Lookup,
 }
 
+/// Beacon's own updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// The version running now.
+    pub current: String,
+    /// The newest release, once a check found one newer than this.
+    pub latest: Option<String>,
+    /// It is downloaded and its checksum matched.
+    pub ready: bool,
+    /// This Beacon can replace itself: the installer set it up.
+    pub can_install: bool,
+    /// How the last check or install went, in words. Empty before the first.
+    pub text: String,
+}
+
 // ---- Messages ---------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1088,6 +1103,9 @@ pub enum ServerMsg {
         jobs: Vec<Job>,
         notify_url: String,
         tools: Vec<Tool>,
+        /// Beacon's own version, so a page left open over an update can tell.
+        #[serde(default)]
+        beacon: String,
     },
     Snapshot(Snapshot),
     Staged(Staged),
@@ -1133,6 +1151,8 @@ pub enum ServerMsg {
     Settings {
         notify_url: String,
     },
+    /// Beacon's own version and what is known of a newer one.
+    Release(Release),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1214,6 +1234,12 @@ pub enum ClientMsg {
     /// Log in to the provider and take its figure now, unless Beacon did
     /// so a short while ago.
     FetchReading,
+    /// What is known of a newer Beacon. Contacts nobody.
+    Release,
+    /// Look for a newer Beacon now, and download it.
+    CheckRelease,
+    /// Install the one downloaded, and restart into it.
+    InstallRelease,
 }
 
 /// `Device::today` was one number before it was split into down and up. A

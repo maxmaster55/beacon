@@ -440,6 +440,12 @@ PROBE = r"""
     await rep("a ping runs as a job with its output", await until(() => /Ping 1\.1\.1\.1/.test($("#jobs").textContent) && /Done/.test($("#jobs").textContent), 8000), $("#jobs").textContent.slice(0, 200));
     await rep("the programs Beacon uses are listed", /nft/.test($("#settings-body").textContent) && /Installed/.test($("#settings-body").textContent));
 
+    await go("settings/system");
+    await rep("the page shows which Beacon this is", await until(() => /^\d+\.\d+\.\d+$/.test($("#beacon-version").textContent)), $("#settings-body").textContent.slice(0, 200));
+    $('[data-act="check-release"]').click();
+    await rep("looking for a new version says how it went, and there is nothing to install", await until(() => /demo does not look/.test($("#release-text").textContent))
+      && !$('[data-act="install-release"]'), $("#release-text").textContent);
+
     // Keeping makes a version to go back to.
     $('[data-act="apply"]').click();
     await until(() => /Keep these settings/.test(barText()));
@@ -702,6 +708,7 @@ def main():
         ("devices-400", (400, 900)),
         ("settings/budget", (1360, 1300)),
         ("settings/backup", (1360, 1000)),
+        ("settings/system", (1360, 1200)),
     ]
     shots = [run(mode, size, args, report_port, args.out) for mode, size in plan if args.only in (None, mode)]
     failed = 0
