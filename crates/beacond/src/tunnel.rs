@@ -427,15 +427,90 @@ pub async fn test(config: &Config, run: &Path) -> Result<f32, String> {
         .unwrap_or_default();
     let _ = std::fs::remove_file(&file);
     took.ok_or_else(|| {
-        let title = config.tunnel.title();
-        let why = said
+        let line = said
             .lines()
             .rev()
             .find(|line| line.contains("ERROR") || line.contains("FATAL"))
-            .map(|line| format!(" sing-box says: {}", line.trim()))
             .unwrap_or_default();
-        format!("{title} did not answer.{why}")
+        if !line.is_empty() {
+            eprintln!("beacond: testing the remote server: {line}");
+        }
+        explain(&config.tunnel, line)
     })
+}
+
+/// What a line from sing-box about a failed test means for the person, and
+/// which settings to look at. The line itself can name dozens of sites.
+fn explain(tunnel: &Tunnel, line: &str) -> String {
+    let title = tunnel.title();
+    let has = |text: &str| line.contains(text);
+    let reality = tunnel.kind == TunnelKind::Reality;
+    // The certificate was for other names: "valid for a, b, not c".
+    let names = line
+        .split_once("certificate is valid for ")
+        .and_then(|(_, rest)| rest.rsplit_once(", not "));
+    if let Some((_, asked)) = names {
+        let asked = brief(asked);
+        return if reality {
+            format!("{title} answered but refused the connection, and showed another website instead. It does not seem to be set up for the site name {asked}. Use the site name (SNI) from the server's own settings. If that is right, check the public key and short ID.")
+        } else {
+            format!("{title} answered, but its certificate is not for {asked}. Check the site name (SNI).")
+        };
+    }
+    if reality && (has("x509:") || has("reality verification failed")) {
+        return format!("{title} answered but refused the connection, and showed a website instead. Check the public key, the short ID and the site name (SNI) against the server's own settings.");
+    }
+    if has("x509:") {
+        return format!("{title} answered, but its certificate is not one Beacon can trust. It may have expired, or be self-signed.");
+    }
+    if has("connection refused") {
+        return format!("Nothing answers on port {} at {}. Check the address and port, that the server's program is running, and the firewall there.", tunnel.port, tunnel.host);
+    }
+    if has("unable to authenticate") {
+        return format!(
+            "{title} answered but refused the login. Check the user name and the password or key."
+        );
+    }
+    if has("host key") {
+        return format!("{title} answered with another host key than the one filled in. Check the host key, and that this is your server.");
+    }
+    if has("unexpected HTTP response status") {
+        return format!(
+            "{title} answered, but not at that path. Check the path and the host header."
+        );
+    }
+    if has("does not look like a TLS handshake") || has("bad HTTP") {
+        return format!(
+            "Something else answers on port {} at {}. Check the port, and the kind of tunnel.",
+            tunnel.port, tunnel.host
+        );
+    }
+    if has("EOF") || has("reset by peer") {
+        let what = match tunnel.kind {
+            TunnelKind::Reality => "the user ID, and that Vision is set as on the server",
+            TunnelKind::Websocket => "the user ID",
+            TunnelKind::Trojan => "the password",
+            TunnelKind::Ssh => "the port, the user name and the password or key",
+        };
+        return format!("{title} answered but closed the connection. Check {what}.");
+    }
+    let timed_out = ["deadline exceeded", "timeout", "timed out", "canceled"];
+    if line.is_empty() || timed_out.iter().any(|text| has(text)) {
+        return format!("{title} did not answer in time. Check the address and port, and the firewall of the server and of the company you rent it from.");
+    }
+    // The end says what went wrong; before it are the steps that led there.
+    let end = line.rsplit("] ").next().unwrap_or(line);
+    format!("{title} did not answer. sing-box says: {}", brief(end))
+}
+
+/// `text` on one short line.
+fn brief(text: &str) -> String {
+    const MOST: usize = 160;
+    let text = text.trim();
+    if text.chars().count() <= MOST {
+        return text.to_owned();
+    }
+    text.chars().take(MOST).chain(['…']).collect()
 }
 
 // ---- Routing ----------------------------------------------------------------
@@ -593,6 +668,64 @@ mod tests {
         .contains("another kind"));
         assert!(read(&format!("vless://{ID}@a.example:4x?security=tls")).contains("port"));
         assert!(read("trojan://a%4@b:1").contains("damaged"));
+    }
+
+    /// The lines are sing-box 1.14.11's own.
+    #[test]
+    fn a_failed_test_says_what_to_check() {
+        let say = |kind, line: &str| {
+            let tunnel = Tunnel {
+                kind,
+                name: "Dubai".into(),
+                host: "203.0.113.24".into(),
+                ..Tunnel::default()
+            };
+            explain(
+                &tunnel,
+                &format!("ERROR[0009] [875348206 443ms] dns: exchange failed for . IN NS: {line}"),
+            )
+        };
+        let names: Vec<String> = (0..80).map(|n| format!("site{n}.oracle.com")).collect();
+        let other = format!(
+            "dial UDP connection: x509: certificate is valid for {}, not www.example.com",
+            names.join(", ")
+        );
+        let text = say(TunnelKind::Reality, &other);
+        assert!(
+            text.contains("refused")
+                && text.contains("www.example.com")
+                && text.contains("short ID"),
+            "{text}"
+        );
+        assert!(!text.contains("oracle") && text.len() < 300, "{text}");
+        assert!(say(TunnelKind::Trojan, &other).contains("not for www.example.com"));
+
+        let unknown = "dial UDP connection: x509: certificate signed by unknown authority";
+        assert!(say(TunnelKind::Reality, unknown).contains("public key"));
+        assert!(say(
+            TunnelKind::Reality,
+            "dial UDP connection: reality verification failed"
+        )
+        .contains("public key"));
+        assert!(say(TunnelKind::Websocket, unknown).contains("trust"));
+        assert!(say(TunnelKind::Reality, "EOF").contains("user ID"));
+        assert!(say(TunnelKind::Trojan, "read destination: EOF").contains("password"));
+        assert!(say(
+            TunnelKind::Websocket,
+            "dial UDP connection: unexpected HTTP response status: 404"
+        )
+        .contains("path"));
+        assert!(say(
+            TunnelKind::Reality,
+            "dial UDP connection: dial tcp 203.0.113.24:443: connect: connection refused"
+        )
+        .contains("port 443"));
+        assert!(say(TunnelKind::Reality, "context deadline exceeded").contains("in time"));
+        let odd = say(TunnelKind::Reality, &"something new ".repeat(50));
+        assert!(
+            odd.contains("something new") && odd.chars().count() < 220,
+            "{odd}"
+        );
     }
 
     #[test]

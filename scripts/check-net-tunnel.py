@@ -175,7 +175,13 @@ def main():
         staged(lambda m: m["draft"]["tunnel"]["id"].startswith("00000000"))
         ws.send({"type": "test_tunnel"})
         said = ws.wait(lambda m: m["type"] == "error", 25)
-        check("a test with a wrong login fails and says so", said and "did not answer" in said["text"], said)
+        check("a test with a wrong login fails and says so", said and "Check the user ID" in said["text"], said)
+        wrong = {**draft["draft"]["tunnel"], "sni": "www.example.org"}
+        ws.send({"type": "set_draft", "config": {**draft["draft"], "tunnel": wrong}})
+        staged(lambda m: m["draft"]["tunnel"]["sni"] == "www.example.org")
+        ws.send({"type": "test_tunnel"})
+        said = ws.wait(lambda m: m["type"] == "error", 25)
+        check("a test with another site name points at it", said and "site name (SNI)" in said["text"] and "x509" not in said["text"], said)
 
         def on(config):
             config["tunnel"] = {**draft["draft"]["tunnel"], "enabled": True}
