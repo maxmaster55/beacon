@@ -743,6 +743,7 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
         &mut tunnel.id,
         &mut tunnel.public_key,
         &mut tunnel.short_id,
+        &mut tunnel.pin,
         &mut tunnel.path,
         &mut tunnel.host_header,
         &mut tunnel.user,
@@ -759,6 +760,11 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
     tunnel.host = tunnel.host.trim_matches(['[', ']']).to_ascii_lowercase();
     tunnel.sni = tunnel.sni.to_ascii_lowercase();
     tunnel.host_header = tunnel.host_header.to_ascii_lowercase();
+    // Links carry base64 in the form that needs no escaping.
+    tunnel.pin = tunnel.pin.replace('-', "+").replace('_', "/");
+    if tunnel.pin.len() == 43 {
+        tunnel.pin.push('=');
+    }
     // As `ssh-keyscan` prints it: the server, the kind of key, the key.
     let words: Vec<&str> = tunnel.host_key.split_whitespace().collect();
     if let Some(at) = words
@@ -781,6 +787,11 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
         return refuse("the site name to show must look like www.example.com.");
     }
     let hex = |text: &str| text.chars().all(|c| c.is_ascii_hexdigit());
+    let sha256 = |text: &str| {
+        let digits = text.strip_suffix('=').unwrap_or_default();
+        let known = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/');
+        digits.len() == 43 && digits.chars().all(known)
+    };
     let uuid = |text: &str| {
         let sizes: Vec<usize> = text.split('-').map(str::len).collect();
         sizes == [8, 4, 4, 4, 12] && hex(&text.replace('-', ""))
@@ -804,6 +815,10 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
                 || tunnel.short_id.len() % 2 != 0 =>
         {
             refuse("the short ID must be up to 16 digits and letters a to f, in pairs.")
+        }
+        TunnelKind::Trojan | TunnelKind::Websocket
+            if !tunnel.pin.is_empty() && !sha256(&tunnel.pin) => {
+            refuse("the server's key fingerprint must be 43 letters, digits, + and /, and then =.")
         }
         TunnelKind::Websocket if !tunnel.path.starts_with('/') => {
             refuse("the path must start with /.")
@@ -1088,6 +1103,7 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
         d.0.push("Login for the remote server changed".into());
     }
     d.secret("Remote server's public key", &a.public_key, &b.public_key);
+    d.secret("Remote server's key fingerprint", &a.pin, &b.pin);
     d.secret("Remote server's host key", &a.host_key, &b.host_key);
     if a.who != b.who {
         d.0.push(format!(
@@ -1652,6 +1668,15 @@ mod tests {
         assert!(check(config.clone()).is_ok());
         config.tunnel.short_id = "abc".into();
         assert!(refused(&config).contains("short ID"));
+        config.tunnel.kind = TunnelKind::Trojan;
+        config.tunnel.password = "p".into();
+        assert!(check(config.clone()).is_ok());
+        for bad in ["A".repeat(42), "é".repeat(22), format!("{}\"", "A".repeat(42))] {
+            config.tunnel.pin = bad;
+            assert!(refused(&config).contains("key fingerprint"));
+        }
+        config.tunnel.pin = format!("-_{}", "A".repeat(41));
+        assert_eq!(check(config.clone()).unwrap().tunnel.pin, format!("+/{}=", "A".repeat(41)));
         config.tunnel.kind = TunnelKind::Websocket;
         config.tunnel.path = "tunnel".into();
         assert!(refused(&config).contains("path"));

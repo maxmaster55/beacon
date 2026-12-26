@@ -155,6 +155,10 @@ fn Details() -> impl IntoView {
             tunnel.kind = kind;
         });
     };
+    // Known by its key, a server takes any name.
+    let any_name = Memo::new(move |_| {
+        store().draft.with(|d| matches!(d.tunnel.kind, TunnelKind::Trojan | TunnelKind::Websocket) && !d.tunnel.pin.is_empty())
+    });
     let no_key = Memo::new(move |_| store().draft.with(|d| d.tunnel.private_key.is_empty()));
     view! {
         <Panel title="Server details">
@@ -187,9 +191,9 @@ fn Details() -> impl IntoView {
             </div>
             <p>
                 {move || match kind.get() {
-                    TunnelKind::Reality => "Best for masking. It looks like a visit to a real website, needs no domain of your own, and Beacon still checks that it is your server.",
-                    TunnelKind::Websocket => "Looks like a website with live updates, and works behind a CDN. The server needs a domain and a certificate.",
-                    TunnelKind::Trojan => "Ordinary HTTPS with a password. The server needs a domain and a certificate.",
+                    TunnelKind::Reality => "Best for masking. It looks like a visit to a real website, needs no domain of your own, and Beacon still checks that it is your server. It takes one site name, the one the server was set up with.",
+                    TunnelKind::Websocket => "Looks like a website with live updates. Set up with the command here, it takes any site name, and you change the name only in Beacon. With a domain and a certificate it also works behind a CDN. It masks less than REALITY: someone who connects to your server to check finds no such website there.",
+                    TunnelKind::Trojan => "Ordinary HTTPS with a password. Set up with the command here, it takes any site name, and you change the name only in Beacon. It masks less than REALITY: someone who connects to your server to check finds no such website there.",
                     TunnelKind::Ssh => "Works with any Linux server as it is. It is encrypted but easy to recognise as SSH, and carries no UDP: some calls and games will not work.",
                 }}
             </p>
@@ -205,6 +209,8 @@ fn Details() -> impl IntoView {
                     hint=move || {
                         if is(TunnelKind::Reality) {
                             "What anyone watching the line sees. It must be the one your server was set up with."
+                        } else if any_name.get() {
+                            "What anyone watching the line sees. Type any name you like: nothing changes on the server."
                         } else {
                             "What anyone watching the line sees. The server's certificate must be for this name. Empty: the server's address."
                         }
@@ -232,6 +238,13 @@ fn Details() -> impl IntoView {
                     }.into_any(),
                 }}
             </div>
+            <Show when=move || is(TunnelKind::Trojan) || is(TunnelKind::Websocket)>
+                <TextField
+                    label="Server's key fingerprint"
+                    bind=bind!(tunnel.pin)
+                    hint="Comes with the link. Beacon knows your server by it, so any site name works. Empty: the certificate must be for the site name."
+                />
+            </Show>
             <Show when=move || is(TunnelKind::Reality)>
                 <div>
                     <Toggle
@@ -295,16 +308,28 @@ fn link_sheet() {
 
 fn setup_sheet() {
     let store = store();
-    let sni = store.draft.with_untracked(|d| d.tunnel.sni.clone());
+    let (kind, sni) = store.draft.with_untracked(|d| (d.tunnel.kind, d.tunnel.sni.clone()));
     let sni = if sni.is_empty() { "www.example.com".to_owned() } else { sni };
+    let any_name = matches!(kind, TunnelKind::Trojan | TunnelKind::Websocket);
+    let options = match kind {
+        TunnelKind::Trojan => "--trojan".to_owned(),
+        TunnelKind::Websocket => "--websocket".to_owned(),
+        _ => format!("--sni {sni}"),
+    };
     store.sheet.show("Set up a new server", move || {
         view! {
             <p>"Rent a small Debian or Ubuntu server in the place you want to come out. Log in to it and run this:"</p>
             <pre class="file wrap" tabindex="0">
-                "curl -fsSL https://raw.githubusercontent.com/maxmaster55/beacon/main/scripts/beacon-server.sh | sudo sh -s -- --sni "
-                {sni.clone()}
+                "curl -fsSL https://raw.githubusercontent.com/maxmaster55/beacon/main/scripts/beacon-server.sh | sudo sh -s -- "
+                {options.clone()}
             </pre>
-            <p>"Put a website you choose after --sni. That name is what anyone watching the line sees. A well-known site that supports TLS 1.3 and is hosted near your server fits best."</p>
+            <p>
+                {if any_name {
+                    "This one takes any site name: you choose the name here. It runs beside the other kinds on the same server, each on a port of its own. If port 443 is taken there, add --port 8443 or another free one."
+                } else {
+                    "Put a website you choose after --sni. That name is what anyone watching the line sees, and it stays fixed. A well-known site that supports TLS 1.3 and is hosted near your server fits best. To change the name whenever you like, close this and choose Trojan or WebSocket first."
+                }}
+            </p>
             <p>"It installs sing-box, makes keys that exist only on that server, and prints a link. Paste the link here."</p>
         }
     });

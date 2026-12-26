@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -370,9 +370,9 @@ pub enum TunnelKind {
     /// VLESS over REALITY: looks like a visit to the site named in `sni`.
     #[default]
     Reality,
-    /// VLESS over a WebSocket on a site with its own certificate.
+    /// VLESS over a WebSocket, with its own certificate, or known by its key.
     Websocket,
-    /// Trojan over TLS, with its own certificate.
+    /// Trojan over TLS, with its own certificate, or known by its key.
     Trojan,
     Ssh,
 }
@@ -409,13 +409,16 @@ pub struct Tunnel {
     pub host: String,
     pub port: u16,
     /// The site name sent in the open when connecting. With REALITY, any
-    /// site the server was set up for; otherwise the certificate's name,
-    /// and empty for `host`.
+    /// site the server was set up for; with a `pin`, any at all; otherwise
+    /// the certificate's name, and empty for `host`.
     pub sni: String,
     /// The user ID, for REALITY and WebSocket.
     pub id: String,
     /// For Trojan, or for SSH without a key.
     pub password: String,
+    /// Trojan and WebSocket: the SHA-256 of the server's public key, in base64. With it
+    /// the server is known by its key, and the certificate's name is free.
+    pub pin: String,
     /// REALITY: the server's public key and the short ID.
     pub public_key: String,
     pub short_id: String,
@@ -446,6 +449,7 @@ impl Default for Tunnel {
             sni: String::new(),
             id: String::new(),
             password: String::new(),
+            pin: String::new(),
             public_key: String::new(),
             short_id: String::new(),
             vision: true,

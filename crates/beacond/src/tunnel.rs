@@ -66,6 +66,11 @@ fn server_name(tunnel: &Tunnel) -> &str {
     }
 }
 
+/// Whether the server is known by its key, and so takes any site name.
+fn known_by_key(tunnel: &Tunnel) -> bool {
+    matches!(tunnel.kind, TunnelKind::Trojan | TunnelKind::Websocket) && !tunnel.pin.is_empty()
+}
+
 /// The server, as a sing-box outbound.
 fn outbound(tunnel: &Tunnel) -> Value {
     let mut out = json!({
@@ -73,7 +78,15 @@ fn outbound(tunnel: &Tunnel) -> Value {
         "server": tunnel.host,
         "server_port": tunnel.port,
     });
-    let tls = json!({ "enabled": true, "server_name": server_name(tunnel) });
+    let mut tls = json!({ "enabled": true, "server_name": server_name(tunnel) });
+    if known_by_key(tunnel) {
+        // Checked in place of the name. Any other key is refused.
+        tls["certificate_public_key_sha256"] = json!([tunnel.pin]);
+        // Before 1.3 the certificate crosses the line in the open, and it
+        // is not for the name that is shown.
+        tls["min_version"] = "1.3".into();
+        tls["utls"] = json!({ "enabled": true, "fingerprint": "chrome" });
+    }
     match tunnel.kind {
         TunnelKind::Reality => {
             out["type"] = "vless".into();
@@ -279,6 +292,7 @@ pub fn read_link(tunnel: &Tunnel, link: &str) -> Result<Tunnel, String> {
                 ("tls", "ws") => {
                     new.kind = TunnelKind::Websocket;
                     new.host_header = take("host");
+                    new.pin = take("pin");
                     let path = take("path");
                     if !path.is_empty() {
                         new.path = path;
@@ -301,6 +315,7 @@ pub fn read_link(tunnel: &Tunnel, link: &str) -> Result<Tunnel, String> {
             new.kind = TunnelKind::Trojan;
             new.password = unescape(login)?;
             new.sni = take("sni");
+            new.pin = take("pin");
         }
         "ssh" => {
             new.kind = TunnelKind::Ssh;
@@ -309,6 +324,10 @@ pub fn read_link(tunnel: &Tunnel, link: &str) -> Result<Tunnel, String> {
             new.password = unescape(password)?;
         }
         _ => return Err(KINDS.into()),
+    }
+    if new.sni.is_empty() && !new.pin.is_empty() {
+        // Any name works, so also the one chosen before.
+        new.sni = tunnel.sni.clone();
     }
     // A link seldom has everything. What is there is worth keeping.
     if new.missing().is_some() {
@@ -452,10 +471,13 @@ fn explain(tunnel: &Tunnel, line: &str) -> String {
     if let Some((_, asked)) = names {
         let asked = brief(asked);
         return if reality {
-            format!("{title} answered but refused the connection, and showed another website instead. It does not seem to be set up for the site name {asked}. Use the site name (SNI) from the server's own settings. If that is right, check the public key and short ID.")
+            format!("{title} answered but refused the connection, and showed another website instead. It does not seem to be set up for the site name {asked}, and REALITY takes one name only. Use the site name (SNI) from the server's own settings, or Trojan or WebSocket for any name. If the name is right, check the public key and short ID.")
         } else {
             format!("{title} answered, but its certificate is not for {asked}. Check the site name (SNI).")
         };
+    }
+    if has("unrecognized remote public key") {
+        return format!("{title} answered with another key than the one filled in. If you set the server up again, paste its new link. If not, something on the way may be answering in its place.");
     }
     if reality && (has("x509:") || has("reality verification failed")) {
         return format!("{title} answered but refused the connection, and showed a website instead. Check the public key, the short ID and the site name (SNI) against the server's own settings.");
@@ -642,6 +664,19 @@ mod tests {
         );
         assert_eq!(trojan.missing(), None);
 
+        // The setup script's link carries the server's key, and any name goes.
+        let any = read("trojan://p@203.0.113.24:443?type=tcp&security=tls&pin=abc-_&sni=www.example.com#Dubai");
+        assert_eq!((any.pin.as_str(), any.missing()), ("abc-_", None));
+        let tls = &outbound(&any)["tls"];
+        assert_eq!((&tls["certificate_public_key_sha256"][0], &tls["insecure"]), (&json!("abc-_"), &Value::Null));
+        assert_eq!(outbound(&trojan)["tls"]["certificate_public_key_sha256"], Value::Null);
+        // Without a name in it, the one chosen before stays.
+        assert_eq!(read_link(&any, "trojan://p@203.0.113.24?pin=abc").unwrap().sni, "www.example.com");
+
+        let any = read(&format!("vless://{ID}@203.0.113.24:8444?type=ws&path=%2Fab&security=tls&pin=abc&sni=www.example.com"));
+        assert_eq!((any.kind, any.path.as_str()), (TunnelKind::Websocket, "/ab"));
+        assert_eq!(outbound(&any)["tls"]["certificate_public_key_sha256"][0], "abc");
+
         // The key that proves which server it is does not come with a link.
         let ssh = read("ssh://beacon:secret@203.0.113.24");
         assert_eq!(
@@ -697,7 +732,7 @@ mod tests {
                 && text.contains("short ID"),
             "{text}"
         );
-        assert!(!text.contains("oracle") && text.len() < 300, "{text}");
+        assert!(!text.contains("oracle") && text.len() < 400, "{text}");
         assert!(say(TunnelKind::Trojan, &other).contains("not for www.example.com"));
 
         let unknown = "dial UDP connection: x509: certificate signed by unknown authority";
@@ -708,6 +743,7 @@ mod tests {
         )
         .contains("public key"));
         assert!(say(TunnelKind::Websocket, unknown).contains("trust"));
+        assert!(say(TunnelKind::Trojan, "dial UDP connection: unrecognized remote public key: 4q8ziuBP").contains("another key"));
         assert!(say(TunnelKind::Reality, "EOF").contains("user ID"));
         assert!(say(TunnelKind::Trojan, "read destination: EOF").contains("password"));
         assert!(say(

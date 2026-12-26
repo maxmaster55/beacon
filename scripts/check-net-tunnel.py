@@ -47,6 +47,36 @@ print("ready", flush=True)
 server.serve_forever()
 """
 
+# Prints the site names seen on the line to the remote server.
+NAMES = """
+import re, socket
+line = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
+line.bind(("w0", 0))
+print("ready", flush=True)
+while True:
+    for name in re.findall(rb"any[a-z0-9]*[.]example[.]org", line.recv(65535)):
+        print(name.decode(), flush=True)
+"""
+
+
+def any_name_server(work, kind, port):
+    """Runs the setup script for `kind`, trojan or websocket, but in `work` and with no
+    systemd. Returns the settings file and the link it made."""
+    text = open(os.path.join(ROOT, "scripts", "beacon-server.sh")).read()
+    for old, new in ((f"{kind.upper()}=/etc/beacon-server-{kind}\n", f"{kind.upper()}={work}/{kind}\n"), ("UNITS=/etc/systemd/system\n", f"UNITS={work}\n"), ("ACCOUNT=beacon-server\n", "ACCOUNT=root\n"),
+                     ("BIN=/usr/local/bin/sing-box\n", f"BIN={shutil.which('sing-box')}\n"), ("\ninstall_sing_box\n", "\n")):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    script, stub = os.path.join(work, "setup.sh"), os.path.join(work, "bin")
+    open(script, "w").write(text)
+    os.makedirs(stub, exist_ok=True)
+    open(os.path.join(stub, "systemctl"), "w").write("#!/bin/sh\n")
+    os.chmod(os.path.join(stub, "systemctl"), 0o755)
+    made = subprocess.run(["sh", script, f"--{kind}", "--address", SERVER, "--port", str(port), "--name", "Dubai"],
+                          env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    assert made.returncode == 0, made.stderr
+    return os.path.join(work, kind, "config.json"), made.stdout.strip().split("\n")[-1]
+
 
 def main():
     rules, base = net.load("check-net-rules"), net.load("checklib")
@@ -92,6 +122,8 @@ def main():
     # The settings the setup script writes, filled in for this network.
     script = open(os.path.join(ROOT, "scripts", "beacon-server.sh")).read()
     text = script.split('cat > "$DIR/config.json" <<EOF\n')[1].split("\nEOF\n")[0]
+    inbound = script.split('die "sing-box made no keys"\n        inbound=$(cat <<EOF\n')[1].split("\nEOF\n")[0]
+    text = text.replace("$inbound", inbound)
     for name, value in (("$port", "443"), ("$id", ident), ("$private", pair["PrivateKey"]), ("$short", "0123456789abcdef"),
                         ("$sni", SNI)):
         text = text.replace(name, value)
@@ -220,6 +252,30 @@ def main():
         remote.append(server.spawn("sing-box", "run", "-c", far))
         check("it goes back to the server by itself", until(lambda: who(pc) == SERVER, 60), who(pc))
         check("with its lookups", until(lambda: lookup(pc) == SITE and asked() == SERVER, 15), asked())
+
+        # Servers that take any site name, which only Beacon then changes.
+        names = provider.spawn(sys.executable, "-c", NAMES)
+        procs.append(names)
+        names.stdout.readline()
+        for kind, far_port in (("trojan", 8443), ("websocket", 8444)):
+            far, link = any_name_server(work, kind, far_port)
+            remote.append(server.spawn("sing-box", "run", "-c", far))
+            ws.send({"type": "tunnel_link", "link": link})
+            draft = staged(lambda m: m["draft"]["tunnel"]["kind"] == kind)
+            check(f"the setup script's {kind} link fills it in", draft and draft["draft"]["tunnel"]["port"] == far_port
+                  and len(draft["draft"]["tunnel"]["pin"]) == 44, draft and draft["draft"]["tunnel"])
+            by_key = {**draft["draft"]["tunnel"], "enabled": True, "fallback": "block"}
+            for site_name in (f"any1{kind}.example.org", f"any2{kind}.example.org"):
+                use(lambda config: config.update(tunnel={**by_key, "sni": site_name}))
+                seen = until(lambda: next((line for line in iter(names.stdout.readline, "") if site_name in line), None))
+                check(f"the line shows {site_name} without a change on the server",
+                      seen and tunnel("up") and until(lambda: who(pc) == SERVER), seen)
+            wrong = {**by_key, "sni": "any3.example.org", "pin": "A" * 43 + "="}
+            ws.send({"type": "set_draft", "config": {**draft["draft"], "tunnel": wrong}})
+            staged(lambda m: m["draft"]["tunnel"]["pin"] == wrong["pin"])
+            ws.send({"type": "test_tunnel"})
+            said = ws.wait(lambda m: m["type"] == "error", 25)
+            check(f"a {kind} server with another key is refused", said and "another key" in said["text"], said)
 
         # Only the TV.
         def chosen(config):

@@ -104,7 +104,7 @@ snake_case.
 
 On connect the server sends, in order:
 
-1. `hello` — `{"type":"hello","version":7,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
+1. `hello` — `{"type":"hello","version":8,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
    `version` is `net::VERSION`; it goes up whenever a message changes shape.
    A client should check it and say so when it does not match. `beacon` is
    the server's own version.
