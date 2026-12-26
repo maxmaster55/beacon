@@ -9,10 +9,19 @@
 # beacon-server.service. Run it again to update sing-box: the keys, and so
 # the link, stay.
 #
+# With --trojan or --websocket in place of --sni and its site it runs a server
+# of that kind, under beacon-server-trojan.service or
+# beacon-server-websocket.service. Those take any site name, so the name can
+# be changed in Beacon alone. They mask less: whoever connects without the
+# login finds no website. All three can run side by side on their own ports.
+#
 # Options:
 #   --sni NAME       the site visitors without a key are shown, and whose name
 #                    is sent when Beacon connects. It must support TLS 1.3.
-#                    Needed the first time
+#                    Needed the first time, but not with
+#                    --trojan or --websocket
+#   --trojan         set up, update or uninstall the Trojan server
+#   --websocket      the same for the WebSocket server
 #   --port N         the port to listen on (443)
 #   --address HOST   the name or address Beacon should dial, when the one
 #                    found is wrong
@@ -29,8 +38,13 @@ VERSION=1.14.11
 SHA256_amd64=4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
 SHA256_arm64=ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182
 BIN=/usr/local/bin/sing-box
-DIR=/etc/beacon-server
-UNIT=/etc/systemd/system/beacon-server.service
+# Used when another sing-box, which is not ours to replace, has that place.
+OWN=/usr/local/lib/beacon-server
+REALITY=/etc/beacon-server
+TROJAN=/etc/beacon-server-trojan
+WEBSOCKET=/etc/beacon-server-websocket
+UNITS=/etc/systemd/system
+ACCOUNT=beacon-server
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'beacon-server: %s\n' "$*" >&2; exit 1; }
@@ -40,6 +54,7 @@ port=443
 address=
 name=Remote
 new=no
+kind=reality
 mode=server
 from=
 while [ $# -gt 0 ]; do
@@ -56,6 +71,8 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --new-keys) new=yes ;;
+        --trojan) kind=trojan ;;
+        --websocket) kind=websocket ;;
         --install-only) mode=install ;;
         --uninstall) mode=uninstall ;;
         *) die "unknown option $1; the top of this script lists them" ;;
@@ -69,10 +86,33 @@ case $port in *[!0-9]*|'') die "--port takes a number" ;; esac
 [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "ports go from 1 to 65535"
 [ "$(id -u)" = 0 ] || die "run it as root, with sudo"
 
+case $kind in
+    reality) DIR=$REALITY service=beacon-server ;;
+    trojan) DIR=$TROJAN service=beacon-server-trojan ;;
+    websocket) DIR=$WEBSOCKET service=beacon-server-websocket ;;
+esac
+# Another of the three that is set up here.
+other=
+for each in "$REALITY" "$TROJAN" "$WEBSOCKET"; do
+    [ "$each" = "$DIR" ] || [ ! -e "$each/config.json" ] || other=$each
+done
+# Whether the sing-box in $BIN came from this script.
+ours() {
+    [ -e "$REALITY/installed" ] || [ -e "$TROJAN/installed" ] || [ -e "$WEBSOCKET/installed" ]
+}
+UNIT=$UNITS/$service.service
+
 if [ "$mode" = uninstall ]; then
-    systemctl disable --now beacon-server.service 2>/dev/null || true
+    systemctl disable --now "$service.service" 2>/dev/null || true
     rm -f "$UNIT"
-    [ ! -e "$DIR/installed" ] || rm -f "$BIN"
+    if [ -n "$other" ]; then
+        # The other server still needs it.
+        [ ! -e "$DIR/installed" ] || : > "$other/installed"
+    else
+        [ ! -e "$DIR/installed" ] || rm -f "$BIN"
+        rm -rf "$OWN"
+        ! id "$ACCOUNT" >/dev/null 2>&1 || userdel "$ACCOUNT"
+    fi
     rm -rf "$DIR"
     systemctl daemon-reload
     say "Removed."
@@ -80,10 +120,15 @@ if [ "$mode" = uninstall ]; then
 fi
 
 install_sing_box() {
+    if [ "$mode" = server ] && [ -e "$BIN" ] && ! ours &&
+        [ "$("$BIN" version 2>/dev/null | awk 'NR == 1 { print $3 }')" != "$VERSION" ]; then
+        # Someone else's: it stays as it is, and so does what runs it.
+        BIN=$OWN/sing-box
+    fi
     if [ -x "$BIN" ] && [ "$("$BIN" version | awk 'NR == 1 { print $3 }')" = "$VERSION" ]; then
         return
     fi
-    if [ -e "$BIN" ] && [ ! -e "$DIR/installed" ]; then
+    if [ "$mode" = install ] && [ -e "$BIN" ] && ! ours; then
         die "$BIN is there already, in another version, and is not from this script. Move it away first."
     fi
     case $(uname -m) in
@@ -104,9 +149,11 @@ install_sing_box() {
     printf '%s  %s\n' "$sum" "$work/sing-box.tar.gz" | sha256sum -c - >/dev/null 2>&1 ||
         die "the download is not the sing-box this script expects, so nothing was installed"
     tar -xzf "$work/sing-box.tar.gz" -C "$work" --strip-components=1
+    # The service runs it as a user that is not root.
+    [ "$BIN" != "$OWN/sing-box" ] || install -d -m 0755 "$OWN"
     install -m 0755 "$work/sing-box" "$BIN"
     install -d -m 0700 "$DIR"
-    : > "$DIR/installed"
+    [ "$BIN" = "$OWN/sing-box" ] || : > "$DIR/installed"
 }
 
 for tool in curl tar sha256sum awk; do
@@ -120,14 +167,22 @@ fi
 command -v systemctl >/dev/null || die "this needs a server with systemd"
 
 [ "$new" = no ] || rm -f "$DIR/link" "$DIR/config.json"
-if [ ! -e "$DIR/link" ]; then
-    [ -n "$sni" ] || die "add --sni and the name of a site, such as --sni www.example.com"
+if [ ! -e "$DIR/link" ] && command -v ss >/dev/null && [ -n "$(ss -Hltn "sport = :$port")" ]; then
+    # Its own server from before has the port until it is started again.
+    systemctl is-active --quiet "$service.service" ||
+        die "port $port is taken by another program here. Add --port and a free one, such as --port 8443"
+fi
+if [ ! -e "$DIR/link" ] && [ "$kind" != reality ]; then
+    command -v openssl >/dev/null || die "openssl is not installed, and --$kind needs it"
+elif [ ! -e "$DIR/link" ]; then
+    [ -n "$sni" ] || die "add --sni and the name of a site, such as --sni www.example.com, or --trojan or --websocket"
     curl -sS --tlsv1.3 --max-time 10 -o /dev/null "https://$sni/" ||
         die "$sni does not answer over TLS 1.3 from here. Choose another site"
 fi
 install_sing_box
 install -d -m 0700 "$DIR"
 
+link=
 if [ ! -e "$DIR/link" ]; then
     if [ -z "$address" ]; then
         # The address this server reaches the internet from. No packet is sent.
@@ -137,23 +192,53 @@ if [ ! -e "$DIR/link" ]; then
                 die "this server does not know its public address. Add --address and the one your provider shows" ;;
         esac
     fi
-    id=$("$BIN" generate uuid)
-    pair=$("$BIN" generate reality-keypair)
-    private=$(printf '%s\n' "$pair" | awk '/^PrivateKey/ { print $2 }')
-    public=$(printf '%s\n' "$pair" | awk '/^PublicKey/ { print $2 }')
-    short=$("$BIN" generate rand --hex 8)
-    [ -n "$id" ] && [ -n "$private" ] && [ -n "$public" ] && [ -n "$short" ] || die "sing-box made no keys"
     umask 077
-    # Through this server to the internet, and not into its own network or
-    # its provider's.
-    cat > "$DIR/config.json" <<EOF
-{
-  "log": { "level": "warn" },
-  "dns": { "servers": [{ "type": "local", "tag": "local" }] },
-  "inbounds": [{
+    if [ "$kind" != reality ]; then
+        keys=$(mktemp -d)
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+            -subj /CN=server -keyout "$keys/key" -out "$keys/certificate" 2>/dev/null || die "openssl made no key"
+        # What Beacon knows the server by, in the form that fits in a link.
+        pin=$(openssl x509 -in "$keys/certificate" -pubkey -noout | openssl pkey -pubin -outform DER |
+            openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
+        [ ${#pin} = 43 ] || die "openssl made no key"
+        # A file as the lines of a JSON list.
+        lines() { sed 's/.*/"&"/; $!s/$/,/' "$1" | tr -d '\n'; }
+        query="security=tls&pin=$pin${sni:+&sni=$sni}"
+        if [ "$kind" = trojan ]; then
+            password=$("$BIN" generate rand --hex 16)
+            [ -n "$password" ] || die "sing-box made no password"
+            users="\"type\": \"trojan\", \"users\": [{ \"password\": \"$password\" }],"
+            login=trojan://$password
+            query="type=tcp&$query"
+        else
+            id=$("$BIN" generate uuid)
+            path=$("$BIN" generate rand --hex 8)
+            [ -n "$id" ] && [ -n "$path" ] || die "sing-box made no login"
+            users="\"type\": \"vless\", \"users\": [{ \"uuid\": \"$id\" }],
+    \"transport\": { \"type\": \"ws\", \"path\": \"/$path\" },"
+            login=vless://$id
+            query="type=ws&path=%2F$path&$query"
+        fi
+        inbound=$(cat <<EOF
+    $users
+    "tls": {
+      "enabled": true,
+      "min_version": "1.3",
+      "certificate": [$(lines "$keys/certificate")],
+      "key": [$(lines "$keys/key")]
+    },
+EOF
+        )
+        rm -rf "$keys"
+    else
+        id=$("$BIN" generate uuid)
+        pair=$("$BIN" generate reality-keypair)
+        private=$(printf '%s\n' "$pair" | awk '/^PrivateKey/ { print $2 }')
+        public=$(printf '%s\n' "$pair" | awk '/^PublicKey/ { print $2 }')
+        short=$("$BIN" generate rand --hex 8)
+        [ -n "$id" ] && [ -n "$private" ] && [ -n "$public" ] && [ -n "$short" ] || die "sing-box made no keys"
+        inbound=$(cat <<EOF
     "type": "vless",
-    "listen": "::",
-    "listen_port": $port,
     "users": [{ "uuid": "$id", "flow": "xtls-rprx-vision" }],
     "tls": {
       "enabled": true,
@@ -164,7 +249,22 @@ if [ ! -e "$DIR/link" ]; then
         "private_key": "$private",
         "short_id": ["$short"]
       }
-    }
+    },
+EOF
+        )
+        login=vless://$id
+        query="type=tcp&security=reality&pbk=$public&sid=$short&sni=$sni&fp=chrome&flow=xtls-rprx-vision"
+    fi
+    # Through this server to the internet, and not into its own network or
+    # its provider's.
+    cat > "$DIR/config.json" <<EOF
+{
+  "log": { "level": "warn" },
+  "dns": { "servers": [{ "type": "local", "tag": "local" }] },
+  "inbounds": [{
+$inbound
+    "listen": "::",
+    "listen_port": $port
   }],
   "outbounds": [{ "type": "direct", "tag": "out" }],
   "route": {
@@ -178,14 +278,19 @@ if [ ! -e "$DIR/link" ]; then
 }
 EOF
     case $address in *:*) host="[$address]" ;; *) host=$address ;; esac
-    printf '%s\n' "vless://$id@$host:$port?type=tcp&security=reality&pbk=$public&sid=$short&sni=$sni&fp=chrome&flow=xtls-rprx-vision#$name" > "$DIR/link"
+    link="$login@$host:$port?$query#$name"
 else
-    say "This server is set up already, so its keys stay. --new-keys starts over."
+    say "This server is set up already, so its keys and any site name stay. --new-keys starts over."
     port=$(sed -n 's/.*"listen_port": \([0-9]*\).*/\1/p' "$DIR/config.json")
 fi
 "$BIN" check -c "$DIR/config.json" || die "sing-box does not accept its settings"
 
-# It runs as a user of its own that owns nothing, and is handed its settings.
+# It runs as a user of its own that owns nothing and can read its settings.
+id "$ACCOUNT" >/dev/null 2>&1 ||
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$ACCOUNT"
+chown "root:$ACCOUNT" "$DIR" "$DIR/config.json"
+chmod 0750 "$DIR"
+chmod 0640 "$DIR/config.json"
 cat > "$UNIT" <<EOF
 [Unit]
 Description=The far end of Beacon's remote server
@@ -193,13 +298,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-DynamicUser=yes
-LoadCredential=config.json:$DIR/config.json
-ExecStart=$BIN --disable-color run -c \${CREDENTIALS_DIRECTORY}/config.json
+User=$ACCOUNT
+Group=$ACCOUNT
+ExecStart=$BIN --disable-color run -c $DIR/config.json
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
+ProtectSystem=strict
 ProtectHome=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
 PrivateDevices=yes
 Restart=on-failure
 RestartSec=5
@@ -210,11 +318,15 @@ WantedBy=multi-user.target
 EOF
 chmod 0644 "$UNIT"
 systemctl daemon-reload
-systemctl enable beacon-server.service >/dev/null 2>&1
-systemctl restart beacon-server.service
+systemctl enable "$service.service" >/dev/null 2>&1
+systemctl restart "$service.service"
 sleep 2
-systemctl is-active --quiet beacon-server.service ||
-    die "it does not stay up. The log says why: journalctl -u beacon-server"
+if ! systemctl is-active --quiet "$service.service"; then
+    systemctl disable --now "$service.service" 2>/dev/null || true
+    die "it does not stay up. The log says why: journalctl -u $service"
+fi
+# Only now: with a link there, the next run would keep these settings.
+[ -z "$link" ] || (umask 077 && printf '%s\n' "$link" > "$DIR/link")
 if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
     ufw allow "$port/tcp" >/dev/null
     say "Opened port $port in ufw."

@@ -557,6 +557,14 @@ PROBE = r"""
     await rep("a link fills the details in", await until(() => $('[data-path="tunnel.host"]').value === "198.51.100.9" && $('[data-path="tunnel.password"]') && $('[data-path="tunnel.sni"]').value === "shop.example.net" && $('[data-path="tunnel.port"]').value === "8443"), body2().slice(0, 300));
     $('[data-act="server-kind"][data-value="reality"]').click();
     await until(() => $('[data-path="tunnel.public_key"]'));
+    $('[data-act="server-kind"][data-value="websocket"]').click();
+    await rep("WebSocket can be known by its key too", await until(() => $('[data-path="tunnel.path"]') && $('[data-path="tunnel.pin"]') && $('[data-path="tunnel.sni"]')), body2().slice(300, 700));
+    $('[data-act="server-kind"][data-value="trojan"]').click();
+    await rep("Trojan can take any site name, with the server known by its key", await until(() => $('[data-path="tunnel.pin"]') && $('[data-path="tunnel.sni"]') && /any site name/.test(body2())), body2().slice(300, 700));
+    $('[data-act="server-setup"]').click();
+    await rep("and has its own setup command", await until(() => $("#sheet").open && /sh -s -- --trojan/.test($("#sheet-body").textContent)), $("#sheet-body").textContent);
+    $("#sheet-ok").click();
+    await wait(200);
     $('[data-act="server-kind"][data-value="ssh"]').click();
     await rep("each kind asks for its own details", await until(() => $('[data-path="tunnel.host_key"]') && !$('[data-path="tunnel.sni"]') && /carries no UDP/.test(body2())), body2().slice(300, 700));
     type($('[data-path="tunnel.user"]'), "");

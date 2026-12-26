@@ -205,7 +205,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "beacon-kit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "beacon-proto",
  "console_error_panic_hook",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "beacond"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
