@@ -113,6 +113,8 @@ ours() {
         [ -e "$SSH_TLS/installed" ]
 }
 UNIT=$UNITS/$service.service
+# Not by `id`: that also finds a user systemd made up for a running service.
+has_account() { grep -q "^$ACCOUNT:" /etc/passwd; }
 # For SSH over TLS, where stunnel hands each connection to an sshd of its own.
 INNER=$service-in
 SOCKET=/run/$INNER.sock
@@ -131,7 +133,7 @@ if [ "$mode" = uninstall ]; then
     else
         [ ! -e "$DIR/installed" ] || rm -f "$BIN"
         rm -rf "$OWN"
-        ! id "$ACCOUNT" >/dev/null 2>&1 || userdel "$ACCOUNT"
+        ! has_account || userdel "$ACCOUNT"
     fi
     rm -rf "$DIR"
     systemctl daemon-reload
@@ -324,30 +326,6 @@ sslVersionMin = TLSv1.3
 socket = l:TCP_NODELAY=1
 connect = $SOCKET
 EOF
-        # It runs as a user that is not root, so nobody else can log in.
-        cat > "$DIR/sshd_config" <<EOF
-HostKey $DIR/host_key
-AuthorizedKeysFile $DIR/authorized_keys
-AllowUsers $ACCOUNT
-AuthenticationMethods publickey
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-UsePAM no
-UseDNS no
-LogLevel ERROR
-LoginGraceTime 20
-ClientAliveInterval 30
-# Traffic is passed on, and nothing else.
-AllowTcpForwarding local
-AllowStreamLocalForwarding no
-AllowAgentForwarding no
-X11Forwarding no
-PermitTunnel no
-PermitTTY no
-PermitUserRC no
-MaxSessions 0
-ForceCommand /bin/false
-EOF
     else
         # Through this server to the internet, and not into its own network or
         # its provider's.
@@ -380,19 +358,76 @@ else
 fi
 if [ "$kind" = ssh-tls ]; then
     run="$BIN $CONFIG"
+    # It runs as a user that is not root, so nobody else can log in.
+    cat > "$DIR/sshd_config" <<EOF
+HostKey $DIR/host_key
+AuthorizedKeysFile $DIR/authorized_keys
+AllowUsers $ACCOUNT
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+UseDNS no
+LogLevel ERROR
+LoginGraceTime 20
+ClientAliveInterval 30
+# Traffic is passed on, and nothing else.
+AllowTcpForwarding local
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+MaxSessions 0
+ForceCommand /bin/false
+EOF
 else
     "$BIN" check -c "$CONFIG" || die "sing-box does not accept its settings"
     run="$BIN --disable-color run -c $CONFIG"
 fi
 
 # It runs as a user of its own that owns nothing and can read its settings.
-id "$ACCOUNT" >/dev/null 2>&1 ||
+make_account() {
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$ACCOUNT"
-chown "root:$ACCOUNT" "$DIR"
-chmod 0750 "$DIR"
-for file in "$CONFIG" "$DIR/tls.key" "$DIR/tls.pem" "$DIR/host_key" "$DIR/authorized_keys" "$DIR/sshd_config"; do
-    [ ! -e "$file" ] || { chown "root:$ACCOUNT" "$file" && chmod 0640 "$file"; }
-done
+}
+let_account_read() {
+    chown "root:$ACCOUNT" "$1"
+    chmod 0750 "$1"
+    for file in config.json stunnel.conf tls.key tls.pem host_key authorized_keys sshd_config; do
+        [ ! -e "$1/$file" ] || { chown "root:$ACCOUNT" "$1/$file" && chmod 0640 "$1/$file"; }
+    done
+}
+# The first version of this script had systemd make up a user for the REALITY
+# server, by the same name. While it runs no real one can be made, and sshd
+# lets nobody log in as one that is made up.
+first=$UNITS/beacon-server.service
+if [ -e "$first" ] && grep -q '^DynamicUser=yes$' "$first"; then
+    say "Moving the REALITY server to a user of its own. It stops for a moment."
+    running=no
+    ! systemctl is-active --quiet beacon-server.service || running=yes
+    before=$(cat "$first")
+    sed -i -e "s/^DynamicUser=yes\$/User=$ACCOUNT\nGroup=$ACCOUNT/" -e '/^LoadCredential=/d' \
+        -e "s|\${CREDENTIALS_DIRECTORY}/config.json|$REALITY/config.json|" "$first"
+    systemctl daemon-reload
+    systemctl stop beacon-server.service
+    if ! has_account && ! make_account; then
+        printf '%s\n' "$before" > "$first"
+        systemctl daemon-reload
+        [ "$running" = no ] || systemctl start beacon-server.service
+        die "the user $ACCOUNT could not be made, so nothing was changed"
+    fi
+    # The others that are set up ran as the made-up one too.
+    for each in "$REALITY" "$TROJAN" "$WEBSOCKET" "$SSH_TLS"; do
+        [ ! -e "$each/link" ] || let_account_read "$each"
+    done
+    [ "$running" = no ] || systemctl start beacon-server.service
+    for each in "$TROJAN" "$WEBSOCKET" "$SSH_TLS"; do
+        systemctl try-restart "${each#/etc/}.service" 2>/dev/null || true
+    done
+fi
+has_account || make_account
+let_account_read "$DIR"
 guard="User=$ACCOUNT
 Group=$ACCOUNT
 NoNewPrivileges=yes
