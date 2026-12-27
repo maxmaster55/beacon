@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 
 use beacon_proto::net::{Config, Fallback, Tunnel, TunnelKind, TunnelState, TUNNEL_IFACE};
 use serde_json::{json, Value};
+use base64::prelude::{Engine, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use tokio::net::UdpSocket;
 use tokio::process::Command;
 
 use crate::system::{find, output, write};
+use crate::wrap::Wrap;
 
 /// Carried by packets on their way to the remote server.
 pub const MARK: &str = "0xbea";
@@ -29,6 +31,10 @@ const FAR_RULE: &str = "3051";
 /// Where sing-box answers lookups made through the server, on loopback.
 pub const DNS_PORT: u16 = 5383;
 const TEST_PORT: u16 = 5384;
+/// For SSH over TLS, after the port for lookups: where `wrap` listens for
+/// sing-box, and where sing-box listens for `wrap`.
+const WRAP_AT: u16 = 2;
+const LINE_AT: u16 = 4;
 /// sing-box's end of the tunnel, out of a range nobody routes.
 const ADDRESS: &str = "198.18.254.1/30";
 /// Lookups without an answer, in a row, that make the server gone.
@@ -72,7 +78,7 @@ fn known_by_key(tunnel: &Tunnel) -> bool {
 }
 
 /// The server, as a sing-box outbound.
-fn outbound(tunnel: &Tunnel) -> Value {
+fn outbound(tunnel: &Tunnel, dns_port: u16) -> Value {
     let mut out = json!({
         "tag": "server",
         "server": tunnel.host,
@@ -123,7 +129,7 @@ fn outbound(tunnel: &Tunnel) -> Value {
             out["password"] = tunnel.password.as_str().into();
             out["tls"] = tls;
         }
-        TunnelKind::Ssh => {
+        TunnelKind::Ssh | TunnelKind::SshTls => {
             out["type"] = "ssh".into();
             out["user"] = tunnel.user.as_str().into();
             out["host_key"] = json!([tunnel.host_key]);
@@ -132,6 +138,10 @@ fn outbound(tunnel: &Tunnel) -> Value {
             } else {
                 out["private_key"] = tunnel.private_key.as_str().into();
             }
+            if tunnel.kind == TunnelKind::SshTls {
+                out["server"] = "127.0.0.1".into();
+                out["server_port"] = (dns_port + WRAP_AT).into();
+            }
         }
     }
     out
@@ -139,7 +149,7 @@ fn outbound(tunnel: &Tunnel) -> Value {
 
 fn sing_box(config: &Config, dns_port: u16, with_port: bool) -> String {
     let tunnel = &config.tunnel;
-    let ssh = tunnel.kind == TunnelKind::Ssh;
+    let ssh = tunnel.kind.is_ssh();
     let near = &config.dns.upstream[0];
     let mut inbounds = vec![json!({
         "type": "direct",
@@ -166,6 +176,21 @@ fn sing_box(config: &Config, dns_port: u16, with_port: bool) -> String {
         // turned into TCP here.
         rules.push(json!({ "port": 53, "action": "hijack-dns" }));
     }
+    let mut outbounds = vec![outbound(tunnel, dns_port)];
+    if tunnel.kind == TunnelKind::SshTls {
+        // What comes back from `wrap` goes to the server as it is.
+        inbounds.push(json!({
+            "type": "direct",
+            "tag": "line",
+            "listen": "127.0.0.1",
+            "listen_port": dns_port + LINE_AT,
+            "network": "tcp",
+            "override_address": tunnel.host,
+            "override_port": tunnel.port,
+        }));
+        outbounds.push(json!({ "type": "direct", "tag": "out" }));
+        rules.insert(0, json!({ "inbound": "line", "outbound": "out" }));
+    }
     let settings = json!({
         "log": { "level": "warn" },
         "dns": {
@@ -184,7 +209,7 @@ fn sing_box(config: &Config, dns_port: u16, with_port: bool) -> String {
             "disable_cache": true,
         },
         "inbounds": inbounds,
-        "outbounds": [outbound(tunnel)],
+        "outbounds": outbounds,
         "route": {
             "rules": rules,
             "final": "server",
@@ -197,6 +222,20 @@ fn sing_box(config: &Config, dns_port: u16, with_port: bool) -> String {
 /// sing-box's settings file.
 pub fn settings(config: &Config) -> String {
     sing_box(config, DNS_PORT, true)
+}
+
+/// Puts TLS around SSH for the sing-box that `settings` is for, when the
+/// tunnel is of that kind.
+pub async fn wrap(tunnel: &Tunnel) -> Result<Option<Wrap>, String> {
+    wrap_for(tunnel, DNS_PORT).await
+}
+
+async fn wrap_for(tunnel: &Tunnel, dns_port: u16) -> Result<Option<Wrap>, String> {
+    if tunnel.kind != TunnelKind::SshTls {
+        return Ok(None);
+    }
+    let (port, to) = (dns_port + WRAP_AT, dns_port + LINE_AT);
+    Wrap::start(port, to, &tunnel.sni, &tunnel.pin).await.map(Some)
 }
 
 /// `config` with nothing secret about the server in it.
@@ -233,6 +272,22 @@ fn unescape(text: &str) -> Result<String, String> {
         bytes.push((high * 16 + low) as u8);
     }
     String::from_utf8(bytes).map_err(|_| bad())
+}
+
+/// The private key file for an Ed25519 key, which a link carries as its 32
+/// bytes in base64.
+fn key_file(text: &str) -> Result<String, String> {
+    // What comes before those bytes in a PKCS #8 file.
+    const HEAD: [u8; 16] = [
+        0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+    ];
+    let key = BASE64_URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
+        .filter(|key| key.len() == 32)
+        .ok_or("The key in that link is damaged: copy all of it again.")?;
+    let body = BASE64_STANDARD.encode([&HEAD[..], &key].concat());
+    Ok(format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"))
 }
 
 /// Fills `tunnel` in from a `vless://`, `trojan://` or `ssh://` link. Who
@@ -322,6 +377,16 @@ pub fn read_link(tunnel: &Tunnel, link: &str) -> Result<Tunnel, String> {
             let (user, password) = login.split_once(':').unwrap_or((login, ""));
             new.user = unescape(user)?;
             new.password = unescape(password)?;
+            new.host_key = take("hostkey");
+            let key = take("key");
+            if !key.is_empty() {
+                new.private_key = key_file(&key)?;
+            }
+            if security == "tls" {
+                new.kind = TunnelKind::SshTls;
+                new.sni = take("sni");
+                new.pin = take("pin");
+            }
         }
         _ => return Err(KINDS.into()),
     }
@@ -419,6 +484,7 @@ pub async fn test(config: &Config, run: &Path) -> Result<f32, String> {
     )?;
     let file = run.join("tunnel-test.json");
     write(&file, &sing_box(config, TEST_PORT, false), true)?;
+    let wrap = wrap_for(&config.tunnel, TEST_PORT).await?;
     let mut child = Command::new(program)
         .args(["--disable-color", "run", "-c"])
         .arg(&file)
@@ -451,6 +517,9 @@ pub async fn test(config: &Config, run: &Path) -> Result<f32, String> {
             .rev()
             .find(|line| line.contains("ERROR") || line.contains("FATAL"))
             .unwrap_or_default();
+        // sing-box only sees that connection end. `wrap` knows why.
+        let tls = wrap.as_ref().map(Wrap::said).unwrap_or_default();
+        let line = if tls.is_empty() { line } else { &tls };
         if !line.is_empty() {
             eprintln!("beacond: testing the remote server: {line}");
         }
@@ -471,7 +540,7 @@ fn explain(tunnel: &Tunnel, line: &str) -> String {
     if let Some((_, asked)) = names {
         let asked = brief(asked);
         return if reality {
-            format!("{title} answered but refused the connection, and showed another website instead. It does not seem to be set up for the site name {asked}, and REALITY takes one name only. Use the site name (SNI) from the server's own settings, or Trojan or WebSocket for any name. If the name is right, check the public key and short ID.")
+            format!("{title} answered but refused the connection, and showed another website instead. It does not seem to be set up for the site name {asked}, and REALITY takes one name only. Use the site name (SNI) from the server's own settings, or one of the other kinds for any name. If the name is right, check the public key and short ID.")
         } else {
             format!("{title} answered, but its certificate is not for {asked}. Check the site name (SNI).")
         };
@@ -512,7 +581,9 @@ fn explain(tunnel: &Tunnel, line: &str) -> String {
             TunnelKind::Reality => "the user ID, and that Vision is set as on the server",
             TunnelKind::Websocket => "the user ID",
             TunnelKind::Trojan => "the password",
-            TunnelKind::Ssh => "the port, the user name and the password or key",
+            TunnelKind::Ssh | TunnelKind::SshTls => {
+                "the port, the user name and the password or key"
+            }
         };
         return format!("{title} answered but closed the connection. Check {what}.");
     }
@@ -652,7 +723,7 @@ mod tests {
             (ws.kind, ws.path.as_str()),
             (TunnelKind::Websocket, "/tunnel")
         );
-        let out = outbound(&ws);
+        let out = outbound(&ws, DNS_PORT);
         // Without a name of its own, the server's own is shown and checked.
         assert_eq!(out["tls"]["server_name"], "vpn.example.org");
         assert_eq!(out["transport"]["headers"]["Host"], "cdn.example.org");
@@ -667,15 +738,15 @@ mod tests {
         // The setup script's link carries the server's key, and any name goes.
         let any = read("trojan://p@203.0.113.24:443?type=tcp&security=tls&pin=abc-_&sni=www.example.com#Dubai");
         assert_eq!((any.pin.as_str(), any.missing()), ("abc-_", None));
-        let tls = &outbound(&any)["tls"];
+        let tls = &outbound(&any, DNS_PORT)["tls"];
         assert_eq!((&tls["certificate_public_key_sha256"][0], &tls["insecure"]), (&json!("abc-_"), &Value::Null));
-        assert_eq!(outbound(&trojan)["tls"]["certificate_public_key_sha256"], Value::Null);
+        assert_eq!(outbound(&trojan, DNS_PORT)["tls"]["certificate_public_key_sha256"], Value::Null);
         // Without a name in it, the one chosen before stays.
         assert_eq!(read_link(&any, "trojan://p@203.0.113.24?pin=abc").unwrap().sni, "www.example.com");
 
         let any = read(&format!("vless://{ID}@203.0.113.24:8444?type=ws&path=%2Fab&security=tls&pin=abc&sni=www.example.com"));
         assert_eq!((any.kind, any.path.as_str()), (TunnelKind::Websocket, "/ab"));
-        assert_eq!(outbound(&any)["tls"]["certificate_public_key_sha256"][0], "abc");
+        assert_eq!(outbound(&any, DNS_PORT)["tls"]["certificate_public_key_sha256"][0], "abc");
 
         // The key that proves which server it is does not come with a link.
         let ssh = read("ssh://beacon:secret@203.0.113.24");
@@ -684,6 +755,15 @@ mod tests {
             (TunnelKind::Ssh, 22, "beacon")
         );
         assert_eq!(ssh.missing(), Some("the server's host key"));
+
+        // Unless it is the setup script's.
+        let key = "A".repeat(43);
+        let link = format!("ssh://beacon-server@vpn.example.org:8446?security=tls&hostkey=ssh-ed25519%20AAAA+/x&key={key}&pin=abc&sni=www.example.com");
+        let tls = read(&link);
+        assert_eq!((tls.kind, tls.missing()), (TunnelKind::SshTls, None));
+        assert_eq!((tls.host_key.as_str(), tls.pin.as_str()), ("ssh-ed25519 AAAA+/x", "abc"));
+        assert!(tls.private_key.starts_with("-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAAA"));
+        assert!(read_link(&Tunnel::default(), &link.replace(&key, "AAA")).is_err());
     }
 
     #[test]
@@ -773,6 +853,24 @@ mod tests {
         let out: Value = serde_json::from_str(&settings(&config(tunnel))).unwrap();
         assert_eq!(out["dns"]["servers"][0]["type"], "tcp");
         assert_eq!(out["route"]["rules"][1]["port"], 53);
+    }
+
+    /// sing-box talks to `wrap`, and `wrap` to the server through sing-box.
+    #[test]
+    fn ssh_over_tls_goes_through_the_wrapper() {
+        let tunnel = Tunnel {
+            kind: TunnelKind::SshTls,
+            host: "vpn.example.org".into(),
+            port: 8446,
+            ..Tunnel::default()
+        };
+        let out: Value = serde_json::from_str(&settings(&config(tunnel))).unwrap();
+        let (ssh, line) = (&out["outbounds"][0], &out["inbounds"][2]);
+        assert_eq!((&ssh["type"], &ssh["server"], &ssh["server_port"]), (&json!("ssh"), &json!("127.0.0.1"), &json!(5385)));
+        assert_eq!((&line["listen_port"], &line["listen"]), (&json!(5387), &json!("127.0.0.1")));
+        assert_eq!((&line["override_address"], &line["override_port"]), (&json!("vpn.example.org"), &json!(8446)));
+        assert_eq!(out["route"]["rules"][0], json!({ "inbound": "line", "outbound": "out" }));
+        assert_eq!(out["dns"]["servers"][0]["type"], "tcp");
     }
 
     #[test]

@@ -9,19 +9,25 @@
 # beacon-server.service. Run it again to update sing-box: the keys, and so
 # the link, stay.
 #
-# With --trojan or --websocket in place of --sni and its site it runs a server
-# of that kind, under beacon-server-trojan.service or
-# beacon-server-websocket.service. Those take any site name, so the name can
-# be changed in Beacon alone. They mask less: whoever connects without the
-# login finds no website. All three can run side by side on their own ports.
+# With --trojan, --websocket or --ssh-tls in place of --sni and its site it
+# runs a server of that kind, under beacon-server-trojan.service and so on.
+# Those take any site name, so the name can be changed in Beacon alone. They
+# mask less: whoever connects without the login finds no website. All of them
+# can run side by side on their own ports.
+#
+# --ssh-tls puts TLS around SSH with stunnel, from the distribution's
+# packages. It starts an sshd of its own for each connection, with its own
+# keys and settings, that only passes traffic on: no shell, no files. The
+# server's usual SSH login is not touched.
 #
 # Options:
 #   --sni NAME       the site visitors without a key are shown, and whose name
 #                    is sent when Beacon connects. It must support TLS 1.3.
 #                    Needed the first time, but not with
-#                    --trojan or --websocket
+#                    --trojan, --websocket or --ssh-tls
 #   --trojan         set up, update or uninstall the Trojan server
 #   --websocket      the same for the WebSocket server
+#   --ssh-tls        the same for the SSH over TLS server
 #   --port N         the port to listen on (443)
 #   --address HOST   the name or address Beacon should dial, when the one
 #                    found is wrong
@@ -43,6 +49,7 @@ OWN=/usr/local/lib/beacon-server
 REALITY=/etc/beacon-server
 TROJAN=/etc/beacon-server-trojan
 WEBSOCKET=/etc/beacon-server-websocket
+SSH_TLS=/etc/beacon-server-ssh-tls
 UNITS=/etc/systemd/system
 ACCOUNT=beacon-server
 
@@ -73,6 +80,7 @@ while [ $# -gt 0 ]; do
         --new-keys) new=yes ;;
         --trojan) kind=trojan ;;
         --websocket) kind=websocket ;;
+        --ssh-tls) kind=ssh-tls ;;
         --install-only) mode=install ;;
         --uninstall) mode=uninstall ;;
         *) die "unknown option $1; the top of this script lists them" ;;
@@ -90,21 +98,33 @@ case $kind in
     reality) DIR=$REALITY service=beacon-server ;;
     trojan) DIR=$TROJAN service=beacon-server-trojan ;;
     websocket) DIR=$WEBSOCKET service=beacon-server-websocket ;;
+    ssh-tls) DIR=$SSH_TLS service=beacon-server-ssh-tls ;;
 esac
-# Another of the three that is set up here.
+CONFIG=$DIR/config.json
+[ "$kind" != ssh-tls ] || CONFIG=$DIR/stunnel.conf
+# Another of them that is set up here.
 other=
-for each in "$REALITY" "$TROJAN" "$WEBSOCKET"; do
-    [ "$each" = "$DIR" ] || [ ! -e "$each/config.json" ] || other=$each
+for each in "$REALITY" "$TROJAN" "$WEBSOCKET" "$SSH_TLS"; do
+    [ "$each" = "$DIR" ] || [ ! -e "$each/link" ] || other=$each
 done
 # Whether the sing-box in $BIN came from this script.
 ours() {
-    [ -e "$REALITY/installed" ] || [ -e "$TROJAN/installed" ] || [ -e "$WEBSOCKET/installed" ]
+    [ -e "$REALITY/installed" ] || [ -e "$TROJAN/installed" ] || [ -e "$WEBSOCKET/installed" ] ||
+        [ -e "$SSH_TLS/installed" ]
 }
 UNIT=$UNITS/$service.service
+# For SSH over TLS, where stunnel hands each connection to an sshd of its own.
+INNER=$service-in
+SOCKET=/run/$INNER.sock
 
 if [ "$mode" = uninstall ]; then
     systemctl disable --now "$service.service" 2>/dev/null || true
     rm -f "$UNIT"
+    if [ "$kind" = ssh-tls ]; then
+        systemctl disable --now "$INNER.socket" 2>/dev/null || true
+        systemctl stop "$INNER@*.service" 2>/dev/null || true
+        rm -f "$UNITS/$INNER.socket" "$UNITS/$INNER@.service"
+    fi
     if [ -n "$other" ]; then
         # The other server still needs it.
         [ ! -e "$DIR/installed" ] || : > "$other/installed"
@@ -118,6 +138,17 @@ if [ "$mode" = uninstall ]; then
     say "Removed."
     exit 0
 fi
+
+install_stunnel() {
+    [ -x /usr/sbin/sshd ] && command -v ssh-keygen >/dev/null || die "the OpenSSH server is not installed"
+    if ! command -v stunnel >/dev/null; then
+        command -v apt-get >/dev/null || die "stunnel is not installed. Install it, and run this again"
+        say "Installing stunnel."
+        { apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y stunnel4; } >/dev/null ||
+            die "stunnel could not be installed"
+    fi
+    BIN=$(command -v stunnel)
+}
 
 install_sing_box() {
     if [ "$mode" = server ] && [ -e "$BIN" ] && ! ours &&
@@ -166,7 +197,7 @@ if [ "$mode" = install ]; then
 fi
 command -v systemctl >/dev/null || die "this needs a server with systemd"
 
-[ "$new" = no ] || rm -f "$DIR/link" "$DIR/config.json"
+[ "$new" = no ] || rm -f "$DIR/link" "$CONFIG"
 if [ ! -e "$DIR/link" ] && command -v ss >/dev/null && [ -n "$(ss -Hltn "sport = :$port")" ]; then
     # Its own server from before has the port until it is started again.
     systemctl is-active --quiet "$service.service" ||
@@ -175,11 +206,11 @@ fi
 if [ ! -e "$DIR/link" ] && [ "$kind" != reality ]; then
     command -v openssl >/dev/null || die "openssl is not installed, and --$kind needs it"
 elif [ ! -e "$DIR/link" ]; then
-    [ -n "$sni" ] || die "add --sni and the name of a site, such as --sni www.example.com, or --trojan or --websocket"
+    [ -n "$sni" ] || die "add --sni and the name of a site, such as --sni www.example.com, or --trojan, --websocket or --ssh-tls"
     curl -sS --tlsv1.3 --max-time 10 -o /dev/null "https://$sni/" ||
         die "$sni does not answer over TLS 1.3 from here. Choose another site"
 fi
-install_sing_box
+if [ "$kind" = ssh-tls ]; then install_stunnel; else install_sing_box; fi
 install -d -m 0700 "$DIR"
 
 link=
@@ -201,10 +232,31 @@ if [ ! -e "$DIR/link" ]; then
         pin=$(openssl x509 -in "$keys/certificate" -pubkey -noout | openssl pkey -pubin -outform DER |
             openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
         [ ${#pin} = 43 ] || die "openssl made no key"
+        query="security=tls&pin=$pin${sni:+&sni=$sni}"
+        if [ "$kind" = ssh-tls ]; then
+            install -m 0600 "$keys/key" "$DIR/tls.key"
+            install -m 0600 "$keys/certificate" "$DIR/tls.pem"
+            ssh-keygen -q -t ed25519 -N '' -C '' -f "$keys/host_key"
+            install -m 0600 "$keys/host_key" "$DIR/host_key"
+            hostkey=$(cut -d ' ' -f 1,2 "$keys/host_key.pub" | sed 's/ /%20/')
+            # Beacon's own key: its 32 bytes go in the link, and the public
+            # half of it here, in the form sshd reads.
+            openssl genpkey -algorithm ed25519 -out "$keys/login" 2>/dev/null || die "openssl made no key"
+            login=$(openssl pkey -in "$keys/login" -outform DER | tail -c 32 | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+            public=$({
+                printf '\000\000\000\013ssh-ed25519\000\000\000\040'
+                openssl pkey -in "$keys/login" -pubout -outform DER | tail -c 32
+            } | openssl base64 -A)
+            [ ${#login} = 43 ] && [ ${#public} = 68 ] && [ -n "$hostkey" ] || die "openssl made no key"
+            printf 'ssh-ed25519 %s\n' "$public" > "$DIR/authorized_keys"
+            query="$query&hostkey=$hostkey&key=$login"
+            login=ssh://$ACCOUNT
+        fi
         # A file as the lines of a JSON list.
         lines() { sed 's/.*/"&"/; $!s/$/,/' "$1" | tr -d '\n'; }
-        query="security=tls&pin=$pin${sni:+&sni=$sni}"
-        if [ "$kind" = trojan ]; then
+        if [ "$kind" = ssh-tls ]; then
+            users=
+        elif [ "$kind" = trojan ]; then
             password=$("$BIN" generate rand --hex 16)
             [ -n "$password" ] || die "sing-box made no password"
             users="\"type\": \"trojan\", \"users\": [{ \"password\": \"$password\" }],"
@@ -255,9 +307,51 @@ EOF
         login=vless://$id
         query="type=tcp&security=reality&pbk=$public&sid=$short&sni=$sni&fp=chrome&flow=xtls-rprx-vision"
     fi
-    # Through this server to the internet, and not into its own network or
-    # its provider's.
-    cat > "$DIR/config.json" <<EOF
+    if [ "$kind" = ssh-tls ]; then
+        # IPv6 and IPv4 where there is IPv6.
+        accept=$port
+        [ ! -s /proc/net/if_inet6 ] || accept=:::$port
+        cat > "$CONFIG" <<EOF
+; port $port
+foreground = yes
+syslog = no
+debug = warning
+[ssh]
+accept = $accept
+cert = $DIR/tls.pem
+key = $DIR/tls.key
+sslVersionMin = TLSv1.3
+socket = l:TCP_NODELAY=1
+connect = $SOCKET
+EOF
+        # It runs as a user that is not root, so nobody else can log in.
+        cat > "$DIR/sshd_config" <<EOF
+HostKey $DIR/host_key
+AuthorizedKeysFile $DIR/authorized_keys
+AllowUsers $ACCOUNT
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+UseDNS no
+LogLevel ERROR
+LoginGraceTime 20
+ClientAliveInterval 30
+# Traffic is passed on, and nothing else.
+AllowTcpForwarding local
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+MaxSessions 0
+ForceCommand /bin/false
+EOF
+    else
+        # Through this server to the internet, and not into its own network or
+        # its provider's.
+        cat > "$CONFIG" <<EOF
 {
   "log": { "level": "warn" },
   "dns": { "servers": [{ "type": "local", "tag": "local" }] },
@@ -277,52 +371,97 @@ $inbound
   }
 }
 EOF
+    fi
     case $address in *:*) host="[$address]" ;; *) host=$address ;; esac
     link="$login@$host:$port?$query#$name"
 else
     say "This server is set up already, so its keys and any site name stay. --new-keys starts over."
-    port=$(sed -n 's/.*"listen_port": \([0-9]*\).*/\1/p' "$DIR/config.json")
+    port=$(sed -n 's/.*"listen_port": \([0-9]*\).*/\1/p; s/^; port \([0-9]*\)$/\1/p' "$CONFIG")
 fi
-"$BIN" check -c "$DIR/config.json" || die "sing-box does not accept its settings"
+if [ "$kind" = ssh-tls ]; then
+    run="$BIN $CONFIG"
+else
+    "$BIN" check -c "$CONFIG" || die "sing-box does not accept its settings"
+    run="$BIN --disable-color run -c $CONFIG"
+fi
 
 # It runs as a user of its own that owns nothing and can read its settings.
 id "$ACCOUNT" >/dev/null 2>&1 ||
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$ACCOUNT"
-chown "root:$ACCOUNT" "$DIR" "$DIR/config.json"
+chown "root:$ACCOUNT" "$DIR"
 chmod 0750 "$DIR"
-chmod 0640 "$DIR/config.json"
-cat > "$UNIT" <<EOF
-[Unit]
-Description=The far end of Beacon's remote server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=$ACCOUNT
+for file in "$CONFIG" "$DIR/tls.key" "$DIR/tls.pem" "$DIR/host_key" "$DIR/authorized_keys" "$DIR/sshd_config"; do
+    [ ! -e "$file" ] || { chown "root:$ACCOUNT" "$file" && chmod 0640 "$file"; }
+done
+guard="User=$ACCOUNT
 Group=$ACCOUNT
-ExecStart=$BIN --disable-color run -c $DIR/config.json
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 RestrictSUIDSGID=yes
 PrivateDevices=yes
+LimitNOFILE=65536"
+needs=network-online.target
+if [ "$kind" = ssh-tls ]; then
+    needs="$needs $INNER.socket"
+    cat > "$UNITS/$INNER.socket" <<EOF
+[Unit]
+Description=Between stunnel and sshd, for Beacon's remote server
+
+[Socket]
+ListenStream=$SOCKET
+SocketGroup=$ACCOUNT
+SocketMode=0660
+Accept=yes
+MaxConnections=256
+TriggerLimitIntervalSec=0
+RemoveOnStop=yes
+EOF
+    # sing-box refuses private addresses by itself. Here systemd does, but
+    # for this machine's own DNS.
+    cat > "$UNITS/$INNER@.service" <<EOF
+[Unit]
+Description=One connection to Beacon's remote server
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=-/usr/sbin/sshd -i -e -f $DIR/sshd_config
+StandardInput=socket
+StandardError=journal
+IPAddressDeny=10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1 fc00::/7 fe80::/10
+IPAddressAllow=127.0.0.53
+CapabilityBoundingSet=
+$guard
+EOF
+    chmod 0644 "$UNITS/$INNER.socket" "$UNITS/$INNER@.service"
+fi
+cat > "$UNIT" <<EOF
+[Unit]
+Description=The far end of Beacon's remote server
+After=$needs
+Wants=$needs
+
+[Service]
+ExecStart=$run
+$guard
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 Restart=on-failure
 RestartSec=5
-LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 EOF
 chmod 0644 "$UNIT"
 systemctl daemon-reload
+[ "$kind" != ssh-tls ] || systemctl restart "$INNER.socket"
 systemctl enable "$service.service" >/dev/null 2>&1
 systemctl restart "$service.service"
 sleep 2
 if ! systemctl is-active --quiet "$service.service"; then
     systemctl disable --now "$service.service" 2>/dev/null || true
+    [ "$kind" != ssh-tls ] || systemctl stop "$INNER.socket" 2>/dev/null || true
     die "it does not stay up. The log says why: journalctl -u $service"
 fi
 # Only now: with a link there, the next run would keep these settings.

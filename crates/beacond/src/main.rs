@@ -24,6 +24,7 @@ mod update;
 mod usage;
 mod validate;
 mod watch;
+mod wrap;
 mod ws;
 
 use std::net::SocketAddr;

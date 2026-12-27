@@ -8,11 +8,13 @@ Usage, from the project root, after `cargo build -p beacond`:
     sudo python3 scripts/check-net-tunnel.py
 
 Nothing outside the namespaces is touched. Needs what check-net-apply.py
-needs, and `sing-box` and `openssl`.
+needs, and `sing-box`, `openssl`, `stunnel` and `sshd`.
 
 The network: a PC and a TV at home, the router, the provider, and behind the
 provider the remote server and a website that says who is asking.
 """
+import re
+import base64
 import importlib.util
 import json
 import os
@@ -60,11 +62,15 @@ while True:
 
 
 def any_name_server(work, kind, port):
-    """Runs the setup script for `kind`, trojan or websocket, but in `work` and with no
-    systemd. Returns the settings file and the link it made."""
+    """Runs the setup script for `kind`, trojan, websocket or ssh-tls, but in `work` and with no
+    systemd. Returns the commands that serve it and the link it made."""
     text = open(os.path.join(ROOT, "scripts", "beacon-server.sh")).read()
-    for old, new in ((f"{kind.upper()}=/etc/beacon-server-{kind}\n", f"{kind.upper()}={work}/{kind}\n"), ("UNITS=/etc/systemd/system\n", f"UNITS={work}\n"), ("ACCOUNT=beacon-server\n", "ACCOUNT=root\n"),
-                     ("BIN=/usr/local/bin/sing-box\n", f"BIN={shutil.which('sing-box')}\n"), ("\ninstall_sing_box\n", "\n")):
+    folder, program = kind.upper().replace("-", "_"), shutil.which("stunnel" if kind == "ssh-tls" else "sing-box")
+    for old, new in ((f"{folder}=/etc/beacon-server-{kind}\n", f"{folder}={work}/{kind}\n"), ("UNITS=/etc/systemd/system\n", f"UNITS={work}\n"), ("ACCOUNT=beacon-server\n", "ACCOUNT=root\n"),
+                     ("if [ \"$kind\" = ssh-tls ]; then install_stunnel; else install_sing_box; fi\n", f"BIN={program}\n"),
+                     ("SOCKET=/run/$INNER.sock\n", f"SOCKET={work}/ssh.sock\n"),
+                     # The folder is under /tmp, which sshd rightly does not trust.
+                     ("UsePAM no\n", "UsePAM no\nStrictModes no\n")):
         assert text.count(old) == 1, old
         text = text.replace(old, new)
     script, stub = os.path.join(work, "setup.sh"), os.path.join(work, "bin")
@@ -75,7 +81,15 @@ def any_name_server(work, kind, port):
     made = subprocess.run(["sh", script, f"--{kind}", "--address", SERVER, "--port", str(port), "--name", "Dubai"],
                           env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"}, capture_output=True, text=True)
     assert made.returncode == 0, made.stderr
-    return os.path.join(work, kind, "config.json"), made.stdout.strip().split("\n")[-1]
+    if kind == "ssh-tls":
+        # sshd wants both of these when it runs as root, as it does here alone.
+        os.makedirs("/run/sshd", exist_ok=True)
+        os.chmod(os.path.join(work, kind, "host_key"), 0o600)
+        # systemd's part, which gives each connection an sshd of its own.
+        inner = ["systemd-socket-activate", "--accept", "--inetd", "-l", os.path.join(work, "ssh.sock"),
+                 "/usr/sbin/sshd", "-i", "-e", "-f", os.path.join(work, kind, "sshd_config")]
+        return [inner, [program, os.path.join(work, kind, "stunnel.conf")]], made.stdout.strip().split("\n")[-1]
+    return [[program, "run", "-c", os.path.join(work, kind, "config.json")]], made.stdout.strip().split("\n")[-1]
 
 
 def main():
@@ -121,7 +135,7 @@ def main():
     ident = run("sing-box", "generate", "uuid").stdout.strip()
     # The settings the setup script writes, filled in for this network.
     script = open(os.path.join(ROOT, "scripts", "beacon-server.sh")).read()
-    text = script.split('cat > "$DIR/config.json" <<EOF\n')[1].split("\nEOF\n")[0]
+    text = "{" + script.split('cat > "$CONFIG" <<EOF\n{')[1].split("\nEOF\n")[0]
     inbound = script.split('die "sing-box made no keys"\n        inbound=$(cat <<EOF\n')[1].split("\nEOF\n")[0]
     text = text.replace("$inbound", inbound)
     for name, value in (("$port", "443"), ("$id", ident), ("$private", pair["PrivateKey"]), ("$short", "0123456789abcdef"),
@@ -257,15 +271,20 @@ def main():
         names = provider.spawn(sys.executable, "-c", NAMES)
         procs.append(names)
         names.stdout.readline()
-        for kind, far_port in (("trojan", 8443), ("websocket", 8444)):
-            far, link = any_name_server(work, kind, far_port)
-            remote.append(server.spawn("sing-box", "run", "-c", far))
+        for kind, far_port in (("trojan", 8443), ("websocket", 8444), ("ssh-tls", 8446)):
+            commands, link = any_name_server(work, kind, far_port)
+            remote.extend([server.spawn(*command) for command in commands])
             ws.send({"type": "tunnel_link", "link": link})
-            draft = staged(lambda m: m["draft"]["tunnel"]["kind"] == kind)
+            draft = staged(lambda m: m["draft"]["tunnel"]["kind"] == kind.replace("-", "_"))
             check(f"the setup script's {kind} link fills it in", draft and draft["draft"]["tunnel"]["port"] == far_port
                   and len(draft["draft"]["tunnel"]["pin"]) == 44, draft and draft["draft"]["tunnel"])
             by_key = {**draft["draft"]["tunnel"], "enabled": True, "fallback": "block"}
-            for site_name in (f"any1{kind}.example.org", f"any2{kind}.example.org"):
+            if kind == "ssh-tls":
+                # The page never gets the key back, so it is made from the link again.
+                seed = base64.urlsafe_b64decode(re.search(r"[?&]key=([\w-]+)", link).group(1) + "=")
+                pkcs8 = base64.b64encode(bytes.fromhex("302e020100300506032b657004220420") + seed).decode()
+                by_key["private_key"] = f"-----BEGIN PRIVATE KEY-----\n{pkcs8}\n-----END PRIVATE KEY-----\n"
+            for site_name in (f"any1{kind[:3]}.example.org", f"any2{kind[:3]}.example.org"):
                 use(lambda config: config.update(tunnel={**by_key, "sni": site_name}))
                 seen = until(lambda: next((line for line in iter(names.stdout.readline, "") if site_name in line), None))
                 check(f"the line shows {site_name} without a change on the server",
@@ -276,6 +295,15 @@ def main():
             ws.send({"type": "test_tunnel"})
             said = ws.wait(lambda m: m["type"] == "error", 25)
             check(f"a {kind} server with another key is refused", said and "another key" in said["text"], said)
+            if kind == "ssh-tls":
+                other = os.path.join(work, "other")
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other], check=True)
+                wrong = {**by_key, "pin": "", "host_key": " ".join(open(other + ".pub").read().split()[:2])}
+                ws.send({"type": "set_draft", "config": {**draft["draft"], "tunnel": wrong}})
+                staged(lambda m: m["draft"]["tunnel"]["host_key"] == wrong["host_key"])
+                ws.send({"type": "test_tunnel"})
+                said = ws.wait(lambda m: m["type"] == "error", 25)
+                check("without a fingerprint, its host key still is checked", said and "another host key" in said["text"], said)
 
         # Only the TV.
         def chosen(config):
@@ -307,7 +335,7 @@ def main():
 if __name__ == "__main__":
     if os.geteuid() != 0:
         sys.exit("check-net-tunnel: run it as root; it works in namespaces of its own")
-    tools = ("nft", "dnsmasq", "ip", "unshare", "nsenter", "dbus-daemon", "networkctl", "sing-box", "openssl")
+    tools = ("nft", "dnsmasq", "ip", "unshare", "nsenter", "dbus-daemon", "networkctl", "sing-box", "openssl", "stunnel", "ssh-keygen")
     missing = [tool for tool in tools if not shutil.which(tool)]
     if missing or not os.path.exists(net.NETWORKD):
         sys.exit(f"check-net-tunnel: not installed: {', '.join(missing) or 'systemd-networkd'}")
