@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use beacon_proto::net::{
-    Band, Config, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TUNNEL_IFACE, VPN_IFACE,
+    Band, Config, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TunnelKind, TUNNEL_IFACE, VPN_IFACE,
 };
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -17,6 +17,7 @@ use crate::demo::Demo;
 use crate::observe::{self, Host, Observed};
 use crate::render::{self, Enforced, Rendered, METER_TABLE, TABLE};
 use crate::tunnel;
+use crate::wrap::Wrap;
 
 /// Where systemd-networkd reads units that last until the next boot. Using
 /// it means removing Beacon and rebooting gives the machine back untouched.
@@ -328,6 +329,8 @@ struct Children {
     hostapd: Service,
     pppd: Service,
     sing_box: Service,
+    /// TLS around what sing-box says, for SSH over TLS.
+    wrap: Option<Wrap>,
     /// Traffic for the remote server goes out the normal way for now.
     bypassed: bool,
     /// The number of the tunnel's port when it was last given its route.
@@ -702,6 +705,7 @@ impl Real {
             children.tc.clear();
             children.shaped.clear();
             children.steered = None;
+            children.wrap = None;
             let _ = tunnel::steer(false, false).await;
             log.push("Nothing to run until an internet port and a home port are chosen.".into());
             return Ok(log);
@@ -855,6 +859,16 @@ impl Real {
                 if find("sing-box").is_some() {
                     output("sing-box", &["--disable-color", "check", "-c", &conf]).await?;
                 }
+                let far = &config.tunnel;
+                let same = |wrap: &Wrap| {
+                    far.kind == TunnelKind::SshTls && wrap.is_for(&far.sni, &far.pin)
+                };
+                if !children.wrap.as_ref().is_some_and(same) {
+                    if let Some(old) = children.wrap.take() {
+                        old.stop().await;
+                    }
+                    children.wrap = tunnel::wrap(far).await?;
+                }
                 let wanted = ["sing-box", "--disable-color", "run", "-c", &conf];
                 let wanted = wanted.map(str::to_owned).to_vec();
                 if children.sing_box.want(wanted, text.clone()).await? {
@@ -863,6 +877,7 @@ impl Real {
             }
             None => {
                 children.sing_box.want(Vec::new(), String::new()).await?;
+                children.wrap = None;
                 let _ = std::fs::remove_file(self.run.join("sing-box.json"));
                 let _ = tunnel::steer(false, false).await;
             }

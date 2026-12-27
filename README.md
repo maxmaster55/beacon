@@ -334,9 +334,9 @@ your phone into the home from outside.)
    [sing-box](https://sing-box.sagernet.org) (checked against a pinned
    checksum), makes keys that exist only there, and prints a link.
 
-   To change the site name in Beacon whenever you like, use `--trojan` or
-   `--websocket` in place of `--sni` and its site. All three can run side by
-   side, each on a port of its own (`--port 8443`).
+   To change the site name in Beacon whenever you like, use `--trojan`,
+   `--websocket` or `--ssh-tls` in place of `--sni` and its site. All of them
+   can run side by side, each on a port of its own (`--port 8443`).
 2. On the router, install sing-box too: the same command with
    `--install-only` in place of `--sni` and its site.
 3. In Beacon: Settings, Remote server, Paste a link, Test the connection.
@@ -347,10 +347,11 @@ your phone into the home from outside.)
 | VLESS with REALITY | A visit to the site you chose | Nothing but the script above |
 | VLESS over WebSocket and TLS | The same | The script with `--websocket`. Or a domain and a certificate, and then only that name, also behind a CDN |
 | Trojan | A visit to whatever site name you type in Beacon | The script with `--trojan`. Or a domain and a certificate, and then only that name |
+| SSH over TLS | A visit to whatever site name you type in Beacon | The script with `--ssh-tls`, or any server with stunnel in front of SSH. No UDP |
 | SSH | SSH | An account. No UDP, so some calls and games do not work |
 
-REALITY masks best, but a server takes one site name. The script's Trojan
-and WebSocket servers take any name, and Beacon knows the server by its key: any other key is
+REALITY masks best, but a server takes one site name. The script's other
+servers take any name, and Beacon knows the server by its key: any other key is
 refused, so nobody can stand in for it. The cost is in the masking. Someone
 who connects to a REALITY server to check finds the real site there. With
 the others they find a certificate that is not for that site, and no site.
@@ -372,9 +373,9 @@ countries and providers restrict such tunnels, so check the rules where you
 and the server are.
 
 `check-net-tunnel.py` tests all of this with real sing-box traffic for
-REALITY, Trojan and WebSocket, between pretend machines. It has not been run
-over the real internet or on router hardware, and SSH has not been tried
-against a real server.
+every kind but plain SSH, between pretend machines. It has not been run on
+router hardware, and of all kinds only WebSocket has been tried over the real
+internet.
 
 ## Before Beacon touches a real network
 

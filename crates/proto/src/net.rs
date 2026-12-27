@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -375,6 +375,16 @@ pub enum TunnelKind {
     /// Trojan over TLS, with its own certificate, or known by its key.
     Trojan,
     Ssh,
+    /// SSH inside TLS that shows whatever name is in `sni`. The server is
+    /// known by its host key, and by `pin` when there is one.
+    SshTls,
+}
+
+impl TunnelKind {
+    /// Whether it is SSH that carries the traffic.
+    pub fn is_ssh(self) -> bool {
+        matches!(self, TunnelKind::Ssh | TunnelKind::SshTls)
+    }
 }
 
 /// What happens when the remote server does not answer.
@@ -416,7 +426,7 @@ pub struct Tunnel {
     pub id: String,
     /// For Trojan, or for SSH without a key.
     pub password: String,
-    /// Trojan and WebSocket: the SHA-256 of the server's public key, in base64. With it
+    /// Trojan, WebSocket and SSH over TLS: the SHA-256 of the server's public key, in base64. With it
     /// the server is known by its key, and the certificate's name is free.
     pub pin: String,
     /// REALITY: the server's public key and the short ID.
@@ -472,13 +482,14 @@ impl Tunnel {
         let secure = matches!(self.kind, TunnelKind::Websocket | TunnelKind::Trojan);
         let uuid = matches!(self.kind, TunnelKind::Reality | TunnelKind::Websocket);
         let reality = self.kind == TunnelKind::Reality;
-        let ssh = self.kind == TunnelKind::Ssh;
+        let ssh = self.kind.is_ssh();
+        let ssh_tls = self.kind == TunnelKind::SshTls;
         let by_address = self.host.parse::<std::net::IpAddr>().is_ok();
         [
             (self.host.is_empty(), "the server's address"),
             (self.port == 0, "the server's port"),
             (
-                self.sni.is_empty() && (reality || (secure && by_address)),
+                self.sni.is_empty() && (reality || ssh_tls || (secure && by_address)),
                 "the site name to show",
             ),
             (uuid && self.id.is_empty(), "the user ID"),

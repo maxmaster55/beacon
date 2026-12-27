@@ -816,7 +816,7 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
         {
             refuse("the short ID must be up to 16 digits and letters a to f, in pairs.")
         }
-        TunnelKind::Trojan | TunnelKind::Websocket
+        TunnelKind::Trojan | TunnelKind::Websocket | TunnelKind::SshTls
             if !tunnel.pin.is_empty() && !sha256(&tunnel.pin) => {
             refuse("the server's key fingerprint must be 43 letters, digits, + and /, and then =.")
         }
@@ -826,7 +826,7 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
         TunnelKind::Websocket if !named(&tunnel.host_header) => {
             refuse("the Host header must look like www.example.com.")
         }
-        TunnelKind::Ssh if tunnel.host_key.split(' ').count() != 2 => refuse(
+        TunnelKind::Ssh | TunnelKind::SshTls if tunnel.host_key.split(' ').count() != 2 => refuse(
             "the host key must look like ssh-ed25519 AAAA… The command ssh-keyscan shows it.",
         ),
         _ => Ok(()),
@@ -1083,6 +1083,7 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
             TunnelKind::Websocket => "WebSocket",
             TunnelKind::Trojan => "Trojan",
             TunnelKind::Ssh => "SSH",
+            TunnelKind::SshTls => "SSH over TLS",
         };
         d.0.push(format!(
             "Kind of tunnel: {} to {}",
@@ -1682,6 +1683,11 @@ mod tests {
         assert!(refused(&config).contains("path"));
         config.tunnel.kind = TunnelKind::Ssh;
         assert!(refused(&config).contains("user name"));
+        config.tunnel.kind = TunnelKind::SshTls;
+        config.tunnel.user = "beacon-server".into();
+        assert!(check(config.clone()).is_ok());
+        config.tunnel.sni = String::new();
+        assert!(refused(&config).contains("site name"));
     }
 
     #[test]

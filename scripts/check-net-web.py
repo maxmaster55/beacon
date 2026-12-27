@@ -565,6 +565,8 @@ PROBE = r"""
     await rep("and has its own setup command", await until(() => $("#sheet").open && /sh -s -- --trojan/.test($("#sheet-body").textContent)), $("#sheet-body").textContent);
     $("#sheet-ok").click();
     await wait(200);
+    $('[data-act="server-kind"][data-value="ssh_tls"]').click();
+    await rep("SSH over TLS asks for a site name and a host key", await until(() => $('[data-path="tunnel.host_key"]') && $('[data-path="tunnel.sni"]') && $('[data-path="tunnel.pin"]') && $('[data-act="server-key"]')), body2().slice(300, 700));
     $('[data-act="server-kind"][data-value="ssh"]').click();
     await rep("each kind asks for its own details", await until(() => $('[data-path="tunnel.host_key"]') && !$('[data-path="tunnel.sni"]') && /carries no UDP/.test(body2())), body2().slice(300, 700));
     type($('[data-path="tunnel.user"]'), "");
