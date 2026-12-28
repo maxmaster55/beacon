@@ -5,6 +5,7 @@ mod alerts;
 mod backup;
 pub mod budget;
 mod diagnostics;
+mod disguise;
 mod dns;
 mod home;
 mod internet;
@@ -23,11 +24,12 @@ use crate::store::store;
 use crate::ui::Icon;
 
 /// Section id, label and icon, in the order they are listed.
-pub const SECTIONS: [(&str, &str, &str); 14] = [
+pub const SECTIONS: [(&str, &str, &str); 15] = [
     ("home", "Home network", "network"),
     ("internet", "Internet", "globe"),
     ("wifi", "Wi-Fi", "wifi"),
     ("server", "Remote server", "waypoints"),
+    ("disguise", "Filter bypass", "shield"),
     ("dns", "DNS and blocking", "funnel"),
     ("vpn", "VPN", "lock"),
     ("sharing", "Fair sharing", "gauge"),
@@ -55,6 +57,7 @@ const GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
             ("dns", "DNS and blocking", "funnel"),
             ("vpn", "VPN", "lock"),
             ("server", "Remote server", "waypoints"),
+            ("disguise", "Filter bypass", "shield"),
             ("name", "Name on the internet", "pencil"),
         ],
     ),
@@ -122,6 +125,7 @@ pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
                     {move || match current.get().as_str() {
                         "internet" => internet::Internet().into_any(),
                         "wifi" => wifi::Wifi().into_any(),
+                        "disguise" => disguise::Disguise().into_any(),
                         "dns" => dns::Dns().into_any(),
                         "server" => server::Server().into_any(),
                         "vpn" => vpn::Vpn().into_any(),

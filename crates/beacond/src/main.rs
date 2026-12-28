@@ -11,6 +11,7 @@ mod config_file;
 mod db;
 mod demo;
 mod devices;
+mod disguise;
 mod dnslog;
 mod keys;
 mod observe;

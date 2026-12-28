@@ -67,7 +67,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 9
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 10
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)

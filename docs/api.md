@@ -104,7 +104,7 @@ snake_case.
 
 On connect the server sends, in order:
 
-1. `hello` — `{"type":"hello","version":9,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
+1. `hello` — `{"type":"hello","version":10,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
    `version` is `net::VERSION`; it goes up whenever a message changes shape.
    A client should check it and say so when it does not match. `beacon` is
    the server's own version.
@@ -118,7 +118,7 @@ On connect the server sends, in order:
 | `type`      | Fields                                                    |
 |-------------|-----------------------------------------------------------|
 | `hello`     | `version, demo, events, jobs, notify_url, tools, beacon`  |
-| `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, tunnel, alerts, budget` |
+| `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, tunnel, disguised, alerts, budget` |
 | `staged`    | the `Staged` struct: config, draft, pending apply         |
 | `event`     | `time, app, text` — one line of the activity list          |
 | `error`     | `text` — an action was refused                            |

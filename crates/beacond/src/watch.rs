@@ -640,6 +640,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             },
             peers,
             tunnel,
+            disguised: shared.system.disguised(&config).await,
             alerts: Vec::new(),
             budget: status,
         };
