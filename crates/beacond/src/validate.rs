@@ -834,14 +834,16 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
     }
 }
 
+/// The site's name in what a person typed or pasted: in
+/// `https://www.example.com/page` it is `www.example.com`.
+pub fn site(text: &str) -> String {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
+    let host = text.split(['/', ':']).next().unwrap_or_default();
+    host.trim_start_matches("*.").trim_matches('.').to_owned()
+}
+
 fn check_disguise(disguise: &mut Disguise) -> Result<(), String> {
-    // People paste addresses: https://www.example.com/page is example's.
-    let site = |text: &str| {
-        let text = text.trim().to_ascii_lowercase();
-        let text = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
-        let host = text.split(['/', ':']).next().unwrap_or_default();
-        host.trim_start_matches("*.").trim_matches('.').to_owned()
-    };
     let mut seen = HashSet::new();
     disguise.sites = disguise.sites.iter().map(|text| site(text)).collect();
     disguise.sites.retain(|name| !name.is_empty() && seen.insert(name.clone()));

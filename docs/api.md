@@ -148,6 +148,7 @@ On connect the server sends, in order:
 | `add_peer`       | `name`               | New WireGuard peer → `peer_added`     |
 | `tunnel_link`    | `link`               | Fill in the remote server from a `vless://`, `trojan://` or `ssh://` link |
 | `test_tunnel`    |                      | Try the draft's remote server → `notice` or `error` |
+| `find_disguise`  | `site`               | Try each filter bypass method on a site, put the first that works in the draft → `notice` or `error` |
 | `diagnose`       | `probe, target`      | Ping/trace/lookup → `job` lines       |
 | `history`        | `range`              | → `history`                           |
 | `show_file`      | `kind, draft`        | → `file`                              |

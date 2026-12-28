@@ -1000,12 +1000,26 @@ pub struct BudgetStatus {
     pub state: BudgetState,
     /// The provider's own figure, while it is the one in use.
     pub reading: Option<Reading>,
+    /// Both counts side by side, once the provider gave two figures.
+    #[serde(default)]
+    pub compared: Option<Compared>,
     /// Devices are held back now.
     pub holding: bool,
     /// Someone asked for full speed until midnight.
     pub released: bool,
     /// Beacon's own login to the provider, while one is set up.
     pub login: Option<LoginStatus>,
+}
+
+/// What the provider and Beacon each counted between two of the provider's
+/// figures, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    /// When the provider took the two, in Unix seconds.
+    pub from: u64,
+    pub to: u64,
+    pub provider: u64,
+    pub beacon: u64,
 }
 
 /// How Beacon's login to the provider's account is going.
@@ -1258,6 +1272,10 @@ pub enum ClientMsg {
     },
     /// Try the draft's remote server without applying anything.
     TestTunnel,
+    /// Find a way past the filter to this site, and put it in the draft.
+    FindDisguise {
+        site: String,
+    },
     Diagnose {
         probe: Probe,
         target: String,

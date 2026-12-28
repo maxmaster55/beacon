@@ -17,12 +17,27 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::path::Path;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use beacon_proto::net::{Disguise, DisguiseMethod};
 use nfq::{Queue, Verdict};
+use tokio::net::TcpSocket;
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+
+use crate::system::{output, write};
 
 pub const QUEUE: u16 = 3050;
+/// For trying a method out, beside the one in use.
+const TRY_QUEUE: u16 = 3051;
+const TRY_MARK: u32 = 0x0800_0000;
+const TRY_TABLE: &str = "beacon_try";
+const ANSWER_WITHIN: Duration = Duration::from_secs(4);
 /// On what the home sends to the internet, so that the queue takes only that.
 pub const HOME_MARK: &str = "0x02000000";
 /// On what is sent from here. The firewall leaves it alone.
@@ -159,7 +174,7 @@ fn find_name(hello: &[u8]) -> Name {
 
 /// Whether the list names this site or one it is part of. An empty list
 /// stands for every site.
-fn listed(sites: &[String], name: &str) -> bool {
+pub fn listed(sites: &[String], name: &str) -> bool {
     sites.is_empty()
         || sites.iter().any(|site| {
             name.strip_suffix(site.as_str())
@@ -489,11 +504,15 @@ impl Drop for Running {
 
 impl Running {
     pub fn start(settings: &Disguise) -> Result<Running, String> {
+        Running::on(QUEUE, settings)
+    }
+
+    fn on(number: u16, settings: &Disguise) -> Result<Running, String> {
         let failed = |e: Error| format!("Filter bypass cannot start: {e}");
         let mut queue = Queue::open().map_err(failed)?;
-        queue.bind(QUEUE).map_err(failed)?;
+        queue.bind(number).map_err(failed)?;
         // When packets come faster than they are looked at, let them pass.
-        queue.set_fail_open(QUEUE, true).map_err(failed)?;
+        queue.set_fail_open(number, true).map_err(failed)?;
         queue.set_nonblocking(true);
         let sender = Sender::open().map_err(failed)?;
         let (stop, stopped) = UnixStream::pair().map_err(failed)?;
@@ -599,6 +618,123 @@ fn serve(
     Ok(())
 }
 
+// ---- Trying -----------------------------------------------------------------
+
+/// Tells whether a site can be reached: the real one, by its certificate.
+/// A provider's page saying "blocked" has none for it.
+fn connector() -> Result<TlsConnector, String> {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    // Where OpenSSL looks too, for one's own authority.
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
+        let own = CertificateDer::pem_file_iter(file).into_iter().flatten();
+        roots.add_parsable_certificates(own.flatten());
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS cannot be used: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+/// Whether the site answers, with its first packets marked for the queue
+/// or without.
+async fn reaches(tls: &TlsConnector, site: &str, to: Ipv4Addr, marked: bool) -> bool {
+    let shake = async {
+        let socket = TcpSocket::new_v4().ok()?;
+        if marked {
+            let mark = TRY_MARK;
+            // SAFETY: the pointer and the length are those of `mark`.
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    (&raw const mark).cast(),
+                    size_of::<u32>() as libc::socklen_t,
+                )
+            };
+            if set < 0 {
+                return None;
+            }
+        }
+        let line = socket.connect((to, 443).into()).await.ok()?;
+        let name = ServerName::try_from(site.to_owned()).ok()?;
+        tls.connect(name, line).await.ok()
+    };
+    let shaken = tokio::time::timeout(ANSWER_WITHIN, shake).await;
+    matches!(shaken, Ok(Some(_)))
+}
+
+/// What to try, mildest first. How far a decoy has to go differs from line
+/// to line, so it is sent to several distances.
+fn tries(now: &Disguise) -> Vec<Disguise> {
+    let with = |method, ttl| Disguise {
+        method,
+        ttl,
+        sites: Vec::new(),
+        ..now.clone()
+    };
+    let mut distances = vec![now.ttl];
+    distances.extend([4, 8, 12, 20].iter().filter(|ttl| **ttl != now.ttl));
+    [DisguiseMethod::Split, DisguiseMethod::Reorder]
+        .into_iter()
+        .map(|method| with(method, now.ttl))
+        .chain(distances.iter().map(|ttl| with(DisguiseMethod::Decoy, *ttl)))
+        .collect()
+}
+
+/// The mildest settings that get to `site`, or `None` when it needs none.
+/// Only connections made here are touched, beside whatever is in use.
+pub async fn find(site: &str, now: &Disguise, run: &Path) -> Result<Option<Disguise>, String> {
+    let to = tokio::net::lookup_host((site, 443))
+        .await
+        .map_err(|_| format!("The name {site} was not found. It may be blocked by DNS."))?
+        .find_map(|address| match address.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .ok_or_else(|| format!("{site} has no IPv4 address."))?;
+    let tls = connector()?;
+    // Twice, so that one lost packet does not count as a filter.
+    for _ in 0..2 {
+        if reaches(&tls, site, to, false).await {
+            return Ok(None);
+        }
+    }
+    let rules = format!(
+        "table inet {TRY_TABLE}\ndelete table inet {TRY_TABLE}\ntable inet {TRY_TABLE} {{\n\tchain out {{\n\t\ttype filter hook postrouting priority 110; policy accept;\n\t\tmeta mark {TRY_MARK:#x} tcp dport 443 queue num {TRY_QUEUE} bypass\n\t}}\n\tchain sent {{\n\t\ttype filter hook output priority raw; policy accept;\n\t\tmeta mark {SENT_MARK:#x} notrack\n\t}}\n}}\n"
+    );
+    let file = run.join("try.nft");
+    write(&file, &rules, false)?;
+    output("nft", &["-f", &file.to_string_lossy()]).await?;
+    let found = try_all(site, to, now, &tls).await;
+    let _ = output("nft", &["delete", "table", "inet", TRY_TABLE]).await;
+    found?.map(Some).ok_or_else(|| {
+        format!("Nothing here gets to {site}. It is probably blocked by its address or by DNS, or it is down. The remote server gets past the first two.")
+    })
+}
+
+async fn try_all(
+    site: &str,
+    to: Ipv4Addr,
+    now: &Disguise,
+    tls: &TlsConnector,
+) -> Result<Option<Disguise>, String> {
+    let running = Running::on(TRY_QUEUE, now)?;
+    for settings in tries(now) {
+        running.set(&settings);
+        let before = running.done();
+        // Counted, or it was not this that got through.
+        if reaches(tls, site, to, true).await && running.done() > before {
+            return Ok(Some(settings));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +834,18 @@ mod tests {
         ] {
             assert_eq!(&name[..cut_in(name)], left);
         }
+    }
+
+    #[test]
+    fn tries_the_mildest_first() {
+        let now = Disguise { sites: vec!["a.org".into()], ..Disguise::default() };
+        let tries: Vec<_> = tries(&now).into_iter().map(|t| {
+            assert!(t.sites.is_empty());
+            (t.method, t.ttl)
+        }).collect();
+        use DisguiseMethod::*;
+        assert_eq!(tries, [(Split, 8), (Reorder, 8), (Decoy, 8), (Decoy, 4), (Decoy, 12), (Decoy, 20)]);
+        assert!(connector().is_ok());
     }
 
     #[test]

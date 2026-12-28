@@ -1,12 +1,14 @@
 //! Filter bypass: getting HTTPS past the provider's filters without a
 //! server elsewhere.
 
-use beacon_proto::net::DisguiseMethod;
+use beacon_proto::net::{ClientMsg, DisguiseMethod};
+use leptos::html;
 use leptos::prelude::*;
 
 use crate::bind;
 use crate::fmt;
 use crate::store::store;
+use crate::ui::sheet::{read, SheetText};
 use crate::ui::{Choice, ListField, NumberField, Panel, TextField, Toggle};
 
 const METHODS: &[(&str, &str)] = &[("split", "Split"), ("reorder", "Split, last part first"), ("decoy", "Decoy first")];
@@ -26,6 +28,26 @@ pub fn Disguise() -> impl IntoView {
         DisguiseMethod::Reorder => "The same, with the last packet sent first. For filters that put packets together again.",
         DisguiseMethod::Decoy => "A harmless packet that names another site goes first, then the real ones, last first. The strongest, and the one most likely to trouble a site.",
     };
+    let find = move |_| {
+        let site = NodeRef::<html::Input>::new();
+        store.sheet.ask(
+            "Find what works",
+            "Try it",
+            false,
+            move || {
+                view! {
+                    <div class="form">
+                        <SheetText label="A site that is blocked" id="find-site" node_ref=site placeholder="www.example.com" required=true />
+                    </div>
+                    <p class="note">"Beacon tries each way on your own line, and fills in the first that opens the site. It takes up to a minute, and nothing changes until you press Apply."</p>
+                }
+            },
+            move || {
+                store.say("Trying each way. This takes up to a minute.");
+                store.request(ClientMsg::FindDisguise { site: read(site) });
+            },
+        );
+    };
     view! {
         <Panel title="Filter bypass" tag=tag>
             <p>
@@ -39,13 +61,16 @@ pub fn Disguise() -> impl IntoView {
                     bind=bind!(disguise.no_quic)
                 />
             </div>
+            <div class="actions">
+                <button class="more" type="button" data-act="find-disguise" on:click=find>"Find what works"</button>
+            </div>
             <ListField
                 label="Only for these sites"
                 hint="Names such as example.com, which stands for www.example.com too. Empty for every site."
                 bind=bind!(disguise.sites)
             />
             <p class="note">
-                "This is not a tunnel: the provider still sees which addresses you connect to, and a site whose address is blocked stays blocked. For those, use the "
+                "This opens sites; it does not give privacy. The provider still sees which addresses you connect to, and a site whose address is blocked stays blocked. For both, use the "
                 <a href="#settings/server">"remote server"</a> "."
             </p>
         </Panel>

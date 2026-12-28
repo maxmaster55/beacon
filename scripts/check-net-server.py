@@ -116,6 +116,7 @@ def run(port, data):
     check("a figure left in the data folder that is too old says why, and waits", event is not None and "hour old" in event["text"], event)
     leave(reading)
     status = budget(ws, lambda b: b["allowance"] == 150 * GB)
+    check("one figure is nothing to compare with", status and status["compared"] is None, status)
     check("a figure left in the data folder is picked up", status and status["reading"] == reading, status)
 
     # ---- Beacon's own login to the provider ------------------------------------

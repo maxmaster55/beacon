@@ -2,7 +2,7 @@
 //! provider's own figure when it differs from Beacon's count.
 
 use beacon_proto::net::{
-    Budget as BudgetConfig, BudgetAction, BudgetState, BudgetStatus, ClientMsg, LoginStatus, ProviderKind, Reading,
+    Budget as BudgetConfig, BudgetAction, BudgetState, BudgetStatus, ClientMsg, Compared, LoginStatus, ProviderKind, Reading,
 };
 use leptos::html;
 use leptos::prelude::*;
@@ -311,5 +311,39 @@ fn Provider() -> impl IntoView {
                 </Show>
             </div>
         </Panel>
+        <Panel title="Is it counted right?">
+            <p>
+                "Everything the house uses passes through Beacon, so it can check your provider's count against its own. It compares the first figure of this period with the latest."
+            </p>
+            <p id="usage-compared" role="status">
+                {move || store.snap.with(|s| compared_words(s.budget.as_ref().and_then(|b| b.compared.as_ref())))}
+            </p>
+        </Panel>
     }
+}
+
+/// What to make of the two counts. Providers count in their own way, a few
+/// percent more or less, so a small difference means nothing.
+fn compared_words(both: Option<&Compared>) -> String {
+    let Some(both) = both else {
+        return "Waiting for a second figure from your provider. With a WE login that takes about six hours.".into();
+    };
+    let (more, less) = (both.provider.max(both.beacon), both.provider.min(both.beacon));
+    let counts = format!(
+        "From {} to {}, your provider counted {} and Beacon {}.",
+        fmt::day_time(both.from),
+        fmt::day_time(both.to),
+        fmt::size(both.provider),
+        fmt::size(both.beacon)
+    );
+    let verdict = if (more as f64) < fmt::GB {
+        "That is too little to judge by. Wait until a few GB were used."
+    } else if (more - less) as f64 <= more as f64 * 0.1 {
+        "They agree: your use is counted, and counted right."
+    } else if both.provider > both.beacon {
+        "Your provider counted more than passed through Beacon. Look for devices on the modem's own Wi-Fi, and for times Beacon was off. If there are none, ask your provider about it."
+    } else {
+        "Your provider counted less than passed through Beacon. Its figure may be running late, or your plan does not count everything."
+    };
+    format!("{counts} {verdict}")
 }

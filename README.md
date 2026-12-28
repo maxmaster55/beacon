@@ -235,6 +235,12 @@ under "What your provider says", and Beacon goes by that, plus what it
 counts from then on, until the period renews. A figure must be less than
 an hour old: what was used since the provider took it is not in it.
 
+**Is it counted right?**, on the same page, puts the two counts side by
+side: what the provider and Beacon each counted between the first figure of
+the period and the latest. Within a tenth they agree. When the provider
+counted more, something went around Beacon (the modem's own Wi-Fi, IPv6 from
+the modem) or Beacon was off; otherwise the bill is worth a question.
+
 A program can do the same: write the figure to `quota-reading.json` in
 Beacon's data folder (`/var/lib/beacon` as root). Beacon reads it within
 two seconds of it changing; one it cannot use says why in Activity. Write
@@ -391,7 +397,9 @@ the rest stays in the kernel at full speed.
 | Split, last part first | The same, backwards | Also joins packets in the order they come |
 | Decoy first | A packet naming another site, then the same, backwards | Also puts packets in their right order |
 
-Start with the first, and go on to the next if a site stays blocked. The
+**Find what works** tries them on a site you name, from the router itself,
+and fills in the first that opens it. By hand, start with the first and go
+on to the next if a site stays blocked. The
 decoy is made so that a server throws it away: it dies after a set number of
 routers, and it carries a TCP signature nobody asked for. A server that takes
 it all the same will fail to load.

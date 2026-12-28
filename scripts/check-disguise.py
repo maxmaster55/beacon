@@ -158,8 +158,20 @@ def main():
     pc.run("ip", "addr", "add", "192.168.1.10/24", "dev", "l0")
     pc.run("ip", "route", "add", "default", "via", "192.168.1.1")
     cert, key, mode = (os.path.join(work, name) for name in ("cert.pem", "key.pem", "mode"))
-    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
-        "-keyout", key, "-out", cert, "-subj", "/CN=www.example.com")
+    ca, ca_key, ask_for, names = (os.path.join(work, name) for name in ("ca.pem", "ca-key.pem", "site.csr", "names"))
+    fresh = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+    with open(names, "w") as out:
+        out.write(f"subjectAltName=DNS:{BLOCKED},DNS:{FREE}\n")
+    for step in (("req", "-x509", *fresh, "-days", "2", "-keyout", ca_key, "-out", ca, "-subj", "/CN=Pretend authority"),
+                 ("req", *fresh, "-keyout", key, "-out", ask_for, "-subj", f"/CN={BLOCKED}"),
+                 ("x509", "-req", "-in", ask_for, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-days", "2", "-extfile", names,
+                  "-out", cert)):
+        done = run("openssl", *step)
+        assert done.returncode == 0, done.stderr
+    # The names, for beacond alone: this mount is this script's own.
+    with open(os.path.join(work, "hosts"), "w") as hosts:
+        hosts.write(f"127.0.0.1 localhost\n{SITE} {BLOCKED} {FREE}\n203.0.113.99 www.away.example\n")
+    run("mount", "--bind", os.path.join(work, "hosts"), "/etc/hosts")
 
     def looks(how):
         with open(mode + ".new", "w") as out:
@@ -175,7 +187,7 @@ def main():
 
     def start():
         proc = subprocess.Popen([net.BEACOND, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"), "--data", data],
-                                stderr=log, env={**os.environ, "BEACON_CONFIRM_SECS": "60"})
+                                stderr=log, env={**os.environ, "BEACON_CONFIRM_SECS": "60", "SSL_CERT_FILE": ca})
         until(lambda: "open http" in open(log.name).read())
         return proc
 
@@ -220,6 +232,28 @@ def main():
             looks(how)
             check(f"the filter that looks at each {how} blocks it, and no other",
                   ask(BLOCKED) is None and ask(FREE) == HOME)
+
+        def find(site):
+            """What beacond says works for a site, and the draft it left."""
+            ws.pending.clear()
+            ws.send({"type": "find_disguise", "site": site})
+            said = ws.wait(lambda m: m["type"] in ("notice", "error"), 60)
+            changed = staged(lambda m: m["changes"], 0.2) if said and said["type"] == "notice" else None
+            left = changed["draft"]["disguise"] if changed else None
+            if left:
+                ws.send({"type": "discard"})
+                staged(lambda m: not m["changes"])
+            return said and said["text"], left
+
+        for how, method in (("packet", "split"), ("arrival", "reorder"), ("stream", "decoy")):
+            looks(how)
+            said, left = find(f"https://{BLOCKED}/page")
+            check(f"it finds that {method} gets past {how}", left and left["enabled"] and left["method"] == method, said)
+        said, left = find(FREE)
+        check("and that a free site needs nothing", left is None and "without any bypass" in said, said)
+        said, left = find("www.away.example")
+        check("a site that is not there is told apart", left is None and "Nothing here" in said, said)
+        check("nothing of the search stays behind", "beacon_try" not in run("nft", "list", "tables").stdout)
 
         def with_(**settings):
             use(lambda config: config["disguise"].update(enabled=True, **settings))
