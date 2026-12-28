@@ -10,7 +10,7 @@
 //! difference, which is why a figure more than an hour old is refused.
 
 use beacon_proto::net::{
-    Budget, BudgetAction, BudgetState, BudgetStatus, Config, Device, DeviceRole, Link, Reading,
+    Budget, BudgetAction, BudgetState, BudgetStatus, Compared, Config, Device, DeviceRole, Link, Reading,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,49 @@ pub struct Figure {
     /// What to add to Beacon's count for the period to get the provider's.
     /// Negative when Beacon had counted more.
     pub adjust: i64,
+    /// The first figure of the period, which later ones are compared with.
+    #[serde(default)]
+    pub first: Option<Mark>,
+}
+
+/// Where both counts stood when the provider gave a figure.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub taken_at: u64,
+    /// The allowance then: when it changes, such as with an add-on, what
+    /// is used no longer follows on from before.
+    pub total: u64,
+    pub provider: u64,
+    pub beacon: u64,
+}
+
+impl Mark {
+    /// The mark to compare with from now on, given the one before.
+    fn after(self, before: Option<Mark>) -> Mark {
+        before
+            .filter(|first| {
+                first.total == self.total
+                    && first.provider <= self.provider
+                    && first.beacon <= self.beacon
+                    && first.taken_at <= self.taken_at
+            })
+            .unwrap_or(self)
+    }
+}
+
+impl Figure {
+    /// What each counted since the first figure of the period.
+    fn compared(&self) -> Option<Compared> {
+        let first = self.first?;
+        let provider = self.reading.total.checked_sub(self.reading.remaining)?;
+        let beacon = i128::from(provider) - i128::from(self.adjust);
+        (self.reading.taken_at > first.taken_at).then_some(Compared {
+            from: first.taken_at,
+            to: self.reading.taken_at,
+            provider: provider.checked_sub(first.provider)?,
+            beacon: u64::try_from(beacon).ok()?.checked_sub(first.beacon)?,
+        })
+    }
 }
 
 /// Why a figure was not used.
@@ -233,6 +276,7 @@ pub fn status(
         heavy_day,
         state,
         reading: figure.map(|figure| figure.reading.clone()),
+        compared: figure.and_then(Figure::compared),
         holding,
         released,
         // The login's own loop knows how it is going.
@@ -322,12 +366,24 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal>
     // `used` is at most 100,000 GB and the count is clamped, so this
     // cannot overflow.
     let adjust = used as i64 - counted.min(i64::MAX as u64) as i64;
-    let figure = Figure {
-        reading,
-        start: day_key(period.start),
-        adjust,
+    let mark = Mark {
+        taken_at: reading.taken_at,
+        total: reading.total,
+        provider: used,
+        beacon: counted,
     };
-    keep(shared, &mut shared.reading.lock().unwrap(), Some(figure));
+    let start = day_key(period.start);
+    {
+        let mut slot = shared.reading.lock().unwrap();
+        let before = slot.as_ref().filter(|figure| figure.start == start);
+        let figure = Figure {
+            reading,
+            start,
+            adjust,
+            first: Some(mark.after(before.and_then(|figure| figure.first))),
+        };
+        keep(shared, &mut slot, Some(figure));
+    }
     shared.emit(text.clone());
     if let Some(renews) = renews {
         if renewal_in(renews.year(), renews.month(), budget.reset_day) != renews {
@@ -613,6 +669,7 @@ mod tests {
             },
             start,
             adjust: 0,
+            first: None,
         };
         // The provider said it renews on the 17th.
         let dated = figure("2026-12-17", 20261117);
@@ -753,6 +810,7 @@ mod tests {
             },
             start: 20261101,
             adjust: 5 * GB as i64,
+            first: None,
         };
         let span = period(1, None, today);
         let status = status(&budget, span, Some(&figure), 27 * GB, 2 * GB, today, false).unwrap();
@@ -789,6 +847,40 @@ mod tests {
         let status = super::status(&budget, span, Some(&huge), 0, u64::MAX, today, false).unwrap();
         assert_eq!(status.used, 0);
         assert_eq!(status.today_share, u64::MAX / 10);
+    }
+
+    #[test]
+    fn compares_what_both_counted_between_two_figures() {
+        let mark = |taken_at, total, provider, beacon| Mark {
+            taken_at,
+            total: total * GB,
+            provider: provider * GB,
+            beacon: beacon * GB,
+        };
+        let figure = |first, now: Mark| Figure {
+            reading: Reading {
+                remaining: now.total - now.provider,
+                total: now.total,
+                renews_on: String::new(),
+                taken_at: now.taken_at,
+            },
+            start: 20261201,
+            adjust: now.provider as i64 - now.beacon as i64,
+            first: Some(first),
+        };
+        // Beacon came later than the period began, and counted less so far.
+        let first = mark(10, 140, 30, 5);
+        assert_eq!(first.after(None), first);
+        assert_eq!(figure(first, first).compared(), None);
+        let second = mark(20, 140, 42, 16);
+        assert_eq!(second.after(Some(first)), first);
+        let both = figure(first, second).compared().unwrap();
+        assert_eq!((both.from, both.to), (10, 20));
+        assert_eq!((both.provider, both.beacon), (12 * GB, 11 * GB));
+        // An add-on, or a count that began again: compared from there on.
+        for other in [mark(20, 200, 42, 16), mark(20, 140, 2, 16), mark(20, 140, 42, 1)] {
+            assert_eq!(other.after(Some(first)), other);
+        }
     }
 
     #[test]

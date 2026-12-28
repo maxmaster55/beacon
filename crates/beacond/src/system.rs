@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use beacon_proto::net::{
-    Band, Config, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TunnelKind, TUNNEL_IFACE, VPN_IFACE,
+    Band, Config, Disguise, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TunnelKind, TUNNEL_IFACE, VPN_IFACE,
 };
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -17,6 +17,7 @@ use crate::demo::Demo;
 use crate::observe::{self, Host, Observed};
 use crate::render::{self, Enforced, Rendered, METER_TABLE, TABLE};
 use crate::tunnel;
+use crate::disguise;
 use crate::wrap::Wrap;
 
 /// Where systemd-networkd reads units that last until the next boot. Using
@@ -123,6 +124,18 @@ impl System {
         match self {
             System::Real(_) => tunnel::probe().await,
             System::Demo(demo) => demo.ping().map(|ms| ms + 137.0),
+        }
+    }
+
+    /// Connections disguised so far, while that runs.
+    pub async fn disguised(&self, config: &Config) -> Option<u64> {
+        match self {
+            System::Real(real) => {
+                let children = real.children.lock().await;
+                let running = children.disguise.as_ref().filter(|d| d.alive());
+                running.map(disguise::Running::done)
+            }
+            System::Demo(_) => config.disguise.enabled.then_some(1284),
         }
     }
 
@@ -331,6 +344,9 @@ struct Children {
     sing_box: Service,
     /// TLS around what sing-box says, for SSH over TLS.
     wrap: Option<Wrap>,
+    disguise: Option<disguise::Running>,
+    /// What it should run with; `None` when it should not.
+    disguise_wanted: Option<Disguise>,
     /// Traffic for the remote server goes out the normal way for now.
     bypassed: bool,
     /// The number of the tunnel's port when it was last given its route.
@@ -341,6 +357,24 @@ struct Children {
     shaped: HashMap<String, u32>,
     /// Whether programs an earlier beacond left running were looked for.
     cleared: bool,
+}
+
+impl Children {
+    /// Starts the disguise if it should run and does not, and gives it its
+    /// settings. True when it was started.
+    fn disguise(&mut self) -> Result<bool, String> {
+        let Some(wanted) = &self.disguise_wanted else {
+            return Ok(false);
+        };
+        if let Some(running) = self.disguise.as_ref().filter(|d| d.alive()) {
+            running.set(wanted);
+            return Ok(false);
+        }
+        // The old one has the queue until it is gone.
+        self.disguise = None;
+        self.disguise = Some(disguise::Running::start(wanted)?);
+        Ok(true)
+    }
 }
 
 /// The device a `tc` line is about.
@@ -706,6 +740,8 @@ impl Real {
             children.shaped.clear();
             children.steered = None;
             children.wrap = None;
+            children.disguise = None;
+            children.disguise_wanted = None;
             let _ = tunnel::steer(false, false).await;
             log.push("Nothing to run until an internet port and a home port are chosen.".into());
             return Ok(log);
@@ -880,6 +916,17 @@ impl Real {
                 children.wrap = None;
                 let _ = std::fs::remove_file(self.run.join("sing-box.json"));
                 let _ = tunnel::steer(false, false).await;
+            }
+        }
+        children.disguise_wanted = config.disguise.enabled.then(|| config.disguise.clone());
+        if children.disguise_wanted.is_none() {
+            children.disguise = None;
+        } else {
+            // The rules pick a connection's first packets, so the kernel
+            // has to count them.
+            let _ = std::fs::write("/proc/sys/net/netfilter/nf_conntrack_acct", "1");
+            if children.disguise()? {
+                log.push("Started the filter bypass.".into());
             }
         }
         // `steer` sends traffic there as soon as its port exists.
@@ -1097,6 +1144,10 @@ impl Real {
     async fn supervise(&self) -> Vec<&'static str> {
         let mut children = self.children.lock().await;
         let mut restarted = Vec::new();
+        // One that cannot start is seen on its page, which then has no count.
+        if matches!(children.disguise(), Ok(true)) {
+            restarted.push("The filter bypass");
+        }
         let Children {
             dnsmasq,
             hostapd,

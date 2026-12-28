@@ -104,7 +104,7 @@ snake_case.
 
 On connect the server sends, in order:
 
-1. `hello` — `{"type":"hello","version":9,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
+1. `hello` — `{"type":"hello","version":10,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
    `version` is `net::VERSION`; it goes up whenever a message changes shape.
    A client should check it and say so when it does not match. `beacon` is
    the server's own version.
@@ -118,7 +118,7 @@ On connect the server sends, in order:
 | `type`      | Fields                                                    |
 |-------------|-----------------------------------------------------------|
 | `hello`     | `version, demo, events, jobs, notify_url, tools, beacon`  |
-| `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, tunnel, alerts, budget` |
+| `snapshot`  | `host, uptime_secs, internet, links, devices, dns, firewall, peers, tunnel, disguised, alerts, budget` |
 | `staged`    | the `Staged` struct: config, draft, pending apply         |
 | `event`     | `time, app, text` — one line of the activity list          |
 | `error`     | `text` — an action was refused                            |
@@ -148,6 +148,7 @@ On connect the server sends, in order:
 | `add_peer`       | `name`               | New WireGuard peer → `peer_added`     |
 | `tunnel_link`    | `link`               | Fill in the remote server from a `vless://`, `trojan://` or `ssh://` link |
 | `test_tunnel`    |                      | Try the draft's remote server → `notice` or `error` |
+| `find_disguise`  | `site`               | Try each filter bypass method on a site, put the first that works in the draft → `notice` or `error` |
 | `diagnose`       | `probe, target`      | Ping/trace/lookup → `job` lines       |
 | `history`        | `range`              | → `history`                           |
 | `show_file`      | `kind, draft`        | → `file`                              |

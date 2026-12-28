@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -35,6 +35,7 @@ pub struct Config {
     pub firewall: Firewall,
     pub vpn: Vpn,
     pub tunnel: Tunnel,
+    pub disguise: Disguise,
     pub qos: Qos,
     pub ddns: Ddns,
     pub routes: Vec<Route>,
@@ -472,6 +473,49 @@ impl Default for Tunnel {
             guests: false,
             fallback: Fallback::Block,
             dns: true,
+        }
+    }
+}
+
+/// How the start of an HTTPS connection is changed to get past a filter
+/// that looks for the site's name. Each does more than the one before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisguiseMethod {
+    /// The name goes out in two packets.
+    #[default]
+    Split,
+    /// The same, last packet first.
+    Reorder,
+    /// The same, after a decoy that names another site.
+    Decoy,
+}
+
+/// Gets HTTPS past the provider's filters without a server elsewhere.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Disguise {
+    pub enabled: bool,
+    pub method: DisguiseMethod,
+    /// Only for these sites and what is under them. Empty: for every site.
+    pub sites: Vec<String>,
+    /// The site the decoy names.
+    pub decoy: String,
+    /// How many routers the decoy gets past before it is thrown away.
+    pub ttl: u8,
+    /// Refuse QUIC, so that browsers use the connections this works on.
+    pub no_quic: bool,
+}
+
+impl Default for Disguise {
+    fn default() -> Disguise {
+        Disguise {
+            enabled: false,
+            method: DisguiseMethod::Split,
+            sites: Vec::new(),
+            decoy: "www.google.com".into(),
+            ttl: 8,
+            no_quic: true,
         }
     }
 }
@@ -956,12 +1000,26 @@ pub struct BudgetStatus {
     pub state: BudgetState,
     /// The provider's own figure, while it is the one in use.
     pub reading: Option<Reading>,
+    /// Both counts side by side, once the provider gave two figures.
+    #[serde(default)]
+    pub compared: Option<Compared>,
     /// Devices are held back now.
     pub holding: bool,
     /// Someone asked for full speed until midnight.
     pub released: bool,
     /// Beacon's own login to the provider, while one is set up.
     pub login: Option<LoginStatus>,
+}
+
+/// What the provider and Beacon each counted between two of the provider's
+/// figures, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    /// When the provider took the two, in Unix seconds.
+    pub from: u64,
+    pub to: u64,
+    pub provider: u64,
+    pub beacon: u64,
 }
 
 /// How Beacon's login to the provider's account is going.
@@ -1011,6 +1069,10 @@ pub struct Snapshot {
     pub peers: Vec<PeerStatus>,
     #[serde(default)]
     pub tunnel: TunnelStatus,
+    /// Connections disguised since that was switched on; `None` while it
+    /// does not run.
+    #[serde(default)]
+    pub disguised: Option<u64>,
     /// Problems that are true right now, worst first.
     pub alerts: Vec<Alert>,
     /// `None` while the data budget is off.
@@ -1210,6 +1272,10 @@ pub enum ClientMsg {
     },
     /// Try the draft's remote server without applying anything.
     TestTunnel,
+    /// Find a way past the filter to this site, and put it in the draft.
+    FindDisguise {
+        site: String,
+    },
     Diagnose {
         probe: Probe,
         target: String,

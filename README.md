@@ -235,6 +235,12 @@ under "What your provider says", and Beacon goes by that, plus what it
 counts from then on, until the period renews. A figure must be less than
 an hour old: what was used since the provider took it is not in it.
 
+**Is it counted right?**, on the same page, puts the two counts side by
+side: what the provider and Beacon each counted between the first figure of
+the period and the latest. Within a tenth they agree. When the provider
+counted more, something went around Beacon (the modem's own Wi-Fi, IPv6 from
+the modem) or Beacon was off; otherwise the bill is worth a question.
+
 A program can do the same: write the figure to `quota-reading.json` in
 Beacon's data folder (`/var/lib/beacon` as root). Beacon reads it within
 two seconds of it changing; one it cannot use says why in Activity. Write
@@ -377,6 +383,40 @@ every kind but plain SSH, between pretend machines. It has not been run on
 router hardware, and of all kinds only WebSocket has been tried over the real
 internet.
 
+## Getting past site filters
+
+Some providers block sites by reading the site's name, which a browser
+sends in the open at the start of every secure connection. Settings, Filter
+bypass changes how that start is sent, so the filter does not recognise it.
+It needs no server, and only the first packets of a connection are handled:
+the rest stays in the kernel at full speed.
+
+| How | What goes out | Gets past a filter that |
+| --- | --- | --- |
+| Split | The name, cut in two, in order | Looks at each packet by itself |
+| Split, last part first | The same, backwards | Also joins packets in the order they come |
+| Decoy first | A packet naming another site, then the same, backwards | Also puts packets in their right order |
+
+**Find what works** tries them on a site you name, from the router itself,
+and fills in the first that opens it. By hand, start with the first and go
+on to the next if a site stays blocked. The
+decoy is made so that a server throws it away: it dies after a set number of
+routers, and it carries a TCP signature nobody asked for. A server that takes
+it all the same will fail to load.
+
+- It works on HTTPS over TCP, port 443. QUIC is refused, so browsers fall
+  back to that; you can turn this off.
+- It is not a tunnel and hides nothing: the provider sees the addresses you
+  connect to. A site blocked by address, or by the provider's own DNS, needs
+  the remote server or another DNS server.
+- What already goes through the remote server is left alone, and so is what
+  the router itself fetches.
+- If beacond stops, connections go out unchanged and the filter works again.
+- It needs nftables' `queue` in the kernel, which distributions' kernels have.
+
+`check-disguise.py` tests all of this against three pretend filters. It has
+not been tried against a real provider's.
+
 ## Before Beacon touches a real network
 
 - Run `beacond` as root. Without root it shows the network and applies nothing.
@@ -419,6 +459,7 @@ python3 scripts/check-net-rules.py    # firewall and DNS, with real traffic in n
 python3 scripts/check-shared-subnet.py   # the same for a modem on the home subnet
 sudo python3 scripts/check-net-apply.py   # beacond for real, in namespaces: apply, undo, restart
 sudo python3 scripts/check-net-tunnel.py  # the remote server, with real sing-box traffic
+sudo python3 scripts/check-disguise.py    # getting past site filters, with real TLS
 sh scripts/check-install.sh           # what the installer would do, changing nothing
 python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser

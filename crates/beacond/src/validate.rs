@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use beacon_proto::net::{
-    Band, Budget, BudgetAction, Config, DeviceRule, Fallback, Proto, ProviderKind, Tunnel,
+    Band, Budget, BudgetAction, Config, DeviceRule, Disguise, DisguiseMethod, Fallback, Proto, ProviderKind, Tunnel,
     TunnelKind, TunnelUse, WanMode, Zone,
 };
 
@@ -533,6 +533,7 @@ pub fn check(mut config: Config) -> Result<Config, String> {
     }
 
     check_tunnel(&mut config.tunnel)?;
+    check_disguise(&mut config.disguise)?;
 
     // ---- The rest ----
     if config.qos.enabled && (config.qos.down_mbit == 0 || config.qos.up_mbit == 0) {
@@ -833,6 +834,33 @@ fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
     }
 }
 
+/// The site's name in what a person typed or pasted: in
+/// `https://www.example.com/page` it is `www.example.com`.
+pub fn site(text: &str) -> String {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
+    let host = text.split(['/', ':']).next().unwrap_or_default();
+    host.trim_start_matches("*.").trim_matches('.').to_owned()
+}
+
+fn check_disguise(disguise: &mut Disguise) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    disguise.sites = disguise.sites.iter().map(|text| site(text)).collect();
+    disguise.sites.retain(|name| !name.is_empty() && seen.insert(name.clone()));
+    disguise.decoy = site(&disguise.decoy);
+    if let Some(bad) = disguise.sites.iter().find(|name| !name_ok(name)) {
+        return Err(format!("Filter bypass: \"{bad}\" is not a name like example.com."));
+    }
+    // A longer name would not fit in one packet with the rest.
+    if !name_ok(&disguise.decoy) || disguise.decoy.len() > 100 {
+        return Err("Filter bypass: the decoy needs a site name like www.example.com.".into());
+    }
+    if disguise.ttl == 0 {
+        return Err("Filter bypass: the decoy has to get past at least one router.".into());
+    }
+    Ok(())
+}
+
 fn check_ssid(ssid: &str, what: &str) -> Result<(), String> {
     let ok = !ssid.is_empty()
         && ssid.len() <= 32
@@ -1127,6 +1155,30 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
     }
     d.switch("Looking names up through the remote server", a.dns, b.dns);
 
+    let (a, b) = (&old.disguise, &new.disguise);
+    d.switch("Filter bypass", a.enabled, b.enabled);
+    if a.method != b.method {
+        d.0.push(format!(
+            "Filter bypass: {}",
+            match b.method {
+                DisguiseMethod::Split => "split the site's name",
+                DisguiseMethod::Reorder => "split the site's name, last part first",
+                DisguiseMethod::Decoy => "send a decoy first",
+            }
+        ));
+    }
+    let sites = |d: &Disguise| {
+        if d.sites.is_empty() {
+            "every site".to_owned()
+        } else {
+            d.sites.join(", ")
+        }
+    };
+    d.text("Sites for the filter bypass", &sites(a), &sites(b));
+    d.text("Site the decoy names", &a.decoy, &b.decoy);
+    d.value("Routers the decoy gets past", &a.ttl, &b.ttl);
+    d.switch("Refusing QUIC", a.no_quic, b.no_quic);
+
     let (a, b) = (&old.qos, &new.qos);
     d.switch("Fair sharing", a.enabled, b.enabled);
     d.value("Line download speed in Mb/s", &a.down_mbit, &b.down_mbit);
@@ -1307,6 +1359,38 @@ mod tests {
         config.wan.iface = "enp1s0".into();
         config.lan.ifaces = vec!["enp2s0".into()];
         config
+    }
+
+    #[test]
+    fn filter_bypass_takes_pasted_addresses() {
+        let mut config = sample();
+        config.disguise.sites =
+            [" https://www.Example.com/a?b", "*.example.org", "example.org.", ""]
+                .map(str::to_owned)
+                .to_vec();
+        let kept = check(config.clone()).unwrap();
+        assert_eq!(kept.disguise.sites, ["www.example.com", "example.org"]);
+        assert_eq!(check(kept.clone()).unwrap(), kept);
+        config.disguise.sites = vec!["a b".into()];
+        assert!(check(config.clone()).unwrap_err().contains("\"a b\""));
+        config.disguise.sites.clear();
+        config.disguise.decoy.clear();
+        assert!(check(config.clone()).unwrap_err().contains("decoy"));
+        config.disguise = Disguise { ttl: 0, ..Disguise::default() };
+        assert!(check(config).unwrap_err().contains("router"));
+
+        let mut on = kept.clone();
+        on.disguise.enabled = true;
+        on.disguise.method = DisguiseMethod::Decoy;
+        on.disguise.sites.clear();
+        assert_eq!(
+            changes(&kept, &on, &|mac| mac.to_owned()),
+            [
+                "Filter bypass switched on",
+                "Filter bypass: send a decoy first",
+                "Sites for the filter bypass: www.example.com, example.org to every site",
+            ]
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 9
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 10
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -116,6 +116,7 @@ def run(port, data):
     check("a figure left in the data folder that is too old says why, and waits", event is not None and "hour old" in event["text"], event)
     leave(reading)
     status = budget(ws, lambda b: b["allowance"] == 150 * GB)
+    check("one figure is nothing to compare with", status and status["compared"] is None, status)
     check("a figure left in the data folder is picked up", status and status["reading"] == reading, status)
 
     # ---- Beacon's own login to the provider ------------------------------------

@@ -4,11 +4,12 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 
 use beacon_kit::notify;
-use beacon_proto::net::{ClientMsg, Config, FileKind, Peer, Probe, ServerMsg};
+use beacon_proto::net::{ClientMsg, Config, DisguiseMethod, FileKind, Peer, Probe, ServerMsg};
 use beacon_proto::Level;
 
 use crate::db::Store;
 use crate::validate::{mac_norm, name_ok, vpn_net};
+use crate::disguise::{self, listed};
 use crate::{budget, keys, provider, render, stage, tunnel, update, watch, Shared, NOTIFY_KEY};
 
 fn notice(text: impl Into<String>) -> Vec<ServerMsg> {
@@ -61,6 +62,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
             }))
         }
         ClientMsg::TestTunnel => test_tunnel(shared).await,
+        ClientMsg::FindDisguise { site } => find_disguise(shared, &site).await,
         ClientMsg::Diagnose { probe, target } => diagnose(shared, probe, target),
         ClientMsg::History { range } => {
             let db = shared.db.clone();
@@ -260,6 +262,47 @@ async fn test_tunnel(shared: &Shared) -> Result<Vec<ServerMsg>, String> {
     Ok(notice(format!(
         "{} answers. A lookup through it takes {took:.0} ms.",
         config.tunnel.title()
+    )))
+}
+
+/// Finds what gets a blocked site past the provider's filter and puts it in
+/// the draft. Only the router's own connections are used to try.
+async fn find_disguise(shared: &Shared, site: &str) -> Result<Vec<ServerMsg>, String> {
+    let site = crate::validate::site(site);
+    if !crate::validate::name_ok(&site) || !site.contains('.') {
+        return Err("Enter the name of a site that is blocked, such as www.example.com.".into());
+    }
+    let _one_at_a_time = shared
+        .testing
+        .try_lock()
+        .map_err(|_| "A test is already running.")?;
+    let now = shared.stage.lock().unwrap().draft.disguise.clone();
+    let found = if shared.system.is_demo() {
+        Some(now)
+    } else {
+        disguise::find(&site, &now, &shared.run).await?
+    };
+    let Some(found) = found else {
+        return Ok(notice(format!(
+            "{site} opens from here without any bypass. Try one that is blocked. If this one does not open on your device, the block is in its DNS or on the device."
+        )));
+    };
+    // Someone may have gone on editing meanwhile.
+    let mut config = shared.stage.lock().unwrap().draft.clone();
+    config.disguise.enabled = true;
+    config.disguise.method = found.method;
+    config.disguise.ttl = found.ttl;
+    if !listed(&config.disguise.sites, &site) {
+        config.disguise.sites.push(site.clone());
+    }
+    stage::set_draft(shared, config)?;
+    Ok(notice(format!(
+        "{site} opens with \"{}\". It is filled in: press Apply to use it.",
+        match found.method {
+            DisguiseMethod::Split => "Split",
+            DisguiseMethod::Reorder => "Split, last part first",
+            DisguiseMethod::Decoy => "Decoy first",
+        }
     )))
 }
 

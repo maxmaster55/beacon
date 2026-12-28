@@ -13,7 +13,7 @@ use beacon_proto::net::{
     WifiSecurity, Zone, GUEST_BRIDGE, LAN_BRIDGE, TUNNEL_IFACE, VPN_IFACE,
 };
 
-use crate::tunnel;
+use crate::{disguise, tunnel};
 use crate::validate::{guest_net, lan_net, protos, Net};
 
 pub const TABLE: &str = "beacon";
@@ -81,6 +81,16 @@ fn home_bridges(config: &Config) -> String {
         write!(bridges, ", \"{GUEST_BRIDGE}\"").unwrap();
     }
     bridges
+}
+
+/// The ports whose devices use this router as their own: the home's, the
+/// guests' and the VPN's.
+fn home_devs(config: &Config) -> String {
+    let mut devs = home_bridges(config);
+    if config.vpn.enabled {
+        write!(devs, ", \"{VPN_IFACE}\"").unwrap();
+    }
+    devs
 }
 
 /// Matches what the router sends to the internet. In a shared subnet the
@@ -271,6 +281,10 @@ pub fn nftables(config: &Config) -> String {
         to_remote_server(config, &mut out);
     }
 
+    if config.disguise.enabled {
+        to_disguise(config, &mut out);
+    }
+
     // Per-device uploads, counted before anything is decided. Downloads are
     // counted in `meter`, where the device's hardware address is known.
     out.push_str("\tchain account {\n\t\ttype filter hook forward priority -10; policy accept;\n");
@@ -391,6 +405,17 @@ pub fn nftables(config: &Config) -> String {
             )
             .unwrap();
         }
+    }
+    if config.disguise.enabled && config.disguise.no_quic {
+        // Browsers then use TCP right away, where the disguise works. What
+        // goes to the remote server needs none.
+        writeln!(
+            out,
+            "\t\tiifname {{ {} }} {} udp dport 443 reject",
+            home_devs(config),
+            outward(config)
+        )
+        .unwrap();
     }
     let through = config
         .firewall
@@ -818,6 +843,37 @@ fn to_remote_server(config: &Config, out: &mut String) {
         writeln!(out, "\t\tiifname \"{GUEST_BRIDGE}\" meta mark set {mark}").unwrap();
     }
     out.push_str("\t}\n\n");
+}
+
+/// Hands the first packets of the home's HTTPS connections to `disguise`.
+/// They are taken after address translation, since what is sent instead
+/// goes straight out. Beacon's own connections, the one to the remote
+/// server among them, are left alone.
+fn to_disguise(config: &Config, out: &mut String) {
+    let mark = disguise::HOME_MARK;
+    writeln!(
+        out,
+        "\tchain disguise_mark {{\n\t\ttype filter hook forward priority 5; policy accept;\n\t\tiifname {{ {} }} {} tcp dport 443 meta mark set meta mark | {mark}\n\t}}\n",
+        home_devs(config),
+        outward(config)
+    )
+    .unwrap();
+    // `bypass`: without anyone to take them they go out as they are. A
+    // kernel that does not count packets says 0, which matches nothing.
+    writeln!(
+        out,
+        "\tchain disguise {{\n\t\ttype filter hook postrouting priority 110; policy accept;\n\t\tmeta mark & {mark} != 0 tcp dport 443 ct direction original ct original packets 1-10 queue num {} bypass\n\t}}\n",
+        disguise::QUEUE
+    )
+    .unwrap();
+    // What comes back from there belongs to a connection the kernel knows
+    // under its home address. It must not take it for a new one.
+    writeln!(
+        out,
+        "\tchain disguised {{\n\t\ttype filter hook output priority raw; policy accept;\n\t\tmeta mark {:#x} notrack\n\t}}\n",
+        disguise::SENT_MARK
+    )
+    .unwrap();
 }
 
 /// Docker sets the kernel's forwarding policy to drop, which would stop a
@@ -1805,6 +1861,31 @@ mod tests {
     }
 
     /// A router that sends everything through a server.
+    #[test]
+    fn disguises_only_the_start_of_what_the_home_sends() {
+        let mut config = full();
+        assert!(!nftables(&config).contains("disguise") && !nftables(&config).contains("queue"));
+        config.disguise.enabled = true;
+        let text = nftables(&config);
+        let mark = "iifname { \"br-lan\", \"br-guest\", \"wg-home\" } oifname \"enp1s0\" tcp dport 443 meta mark set";
+        let mark = mark.replace("br-guest", GUEST_BRIDGE).replace("wg-home", VPN_IFACE);
+        assert!(chain(&text, "disguise_mark").contains(&mark), "{text}");
+        let queue = chain(&text, "disguise");
+        assert!(queue.contains("ct original packets 1-10 queue num 3050 bypass"));
+        assert!(chain(&text, "disguised").contains("meta mark 0x4000000 notrack"));
+        assert!(chain(&text, "forward").contains("udp dport 443 reject"));
+        config.disguise.no_quic = false;
+        assert!(!nftables(&config).contains("udp dport 443"));
+        // What goes to the remote server is not touched.
+        config.tunnel.enabled = true;
+        assert!(!chain(&nftables(&config), "disguise_mark").contains(TUNNEL_IFACE));
+        // A shared subnet's own traffic is not the internet's.
+        config = router();
+        config.wan.mode = WanMode::Shared;
+        config.disguise.enabled = true;
+        assert!(chain(&nftables(&config), "disguise_mark").contains("oifname \"br-lan\" ip daddr != 192.168.1.0/24"));
+    }
+
     fn tunnelled() -> Config {
         let mut config = router();
         config.tunnel.enabled = true;
