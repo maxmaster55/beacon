@@ -44,17 +44,23 @@ pub fn Rail() -> impl IntoView {
                     .collect_view()}
             </div>
             <div class="rail-foot">
-                <ThemePicker />
+                <button class="nav" id="theme-btn" type="button" popovertarget="themes">
+                    <span class="nav-pill"><span class="nav-ind"></span><Icon name="palette" /></span>
+                    <span class="nav-label">"Theme"</span>
+                </button>
                 <button class="nav" id="logout" type="button" on:click=move |_| session::log_out(store)>
                     <span class="nav-pill"><span class="nav-ind"></span><Icon name="log-out" /></span>
                     <span class="nav-label">"Log out"</span>
                 </button>
             </div>
+            <div class="theme-menu" id="themes" popover="auto">
+                <ThemePicker />
+            </div>
         </nav>
     }
 }
 
-/// The four colour themes, as swatches in the shape of their name.
+/// The colour themes, each a swatch and its name.
 #[component]
 pub fn ThemePicker(#[prop(optional)] large: bool) -> impl IntoView {
     let current = store().theme;
@@ -74,7 +80,7 @@ pub fn ThemePicker(#[prop(optional)] large: bool) -> impl IntoView {
                             on:click=move |_| theme::choose(current, id)
                         >
                             <span style=format!("background:{colour};border-radius:{radius}")></span>
-                            {large.then(|| view! { <b>{label}</b> })}
+                            <b>{label}</b>
                         </button>
                     }
                 })

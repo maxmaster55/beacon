@@ -47,16 +47,16 @@ const FIRST_WIDGETS: &[&str] = &[
 
 const ALL_WIDGETS: &[(&str, &str)] = &[
     ("figures", "Key figures"),
-    ("talkers", "Top bandwidth"),
+    ("talkers", "Using the most right now"),
     ("links", "Connections"),
     ("dns_shield", "DNS shield"),
-    ("dhcp_pool", "DHCP pool"),
-    ("wifi_ap", "APs & Wi-Fi"),
-    ("firewall", "Firewall & forwards"),
-    ("lookups", "Live DNS lookups"),
-    ("history", "History chart"),
+    ("dhcp_pool", "Addresses at home"),
+    ("wifi_ap", "Access points and Wi-Fi"),
+    ("firewall", "Firewall and forwards"),
+    ("lookups", "Latest lookups"),
+    ("history", "History"),
     ("quick_actions", "Quick actions"),
-    ("vpn", "VPN peers"),
+    ("vpn", "VPN"),
     ("budget", "Data budget"),
     ("activity", "Recent activity"),
 ];
@@ -90,7 +90,7 @@ fn write_list<T: serde::Serialize>(key: &str, list: &[T]) {
 
 /// The saved layout, with any default widget that is new since it was saved.
 fn load_widgets() -> Vec<String> {
-    let Some(mut list) = read_list(WIDGETS_KEY).filter(|list| !list.is_empty()) else {
+    let Some(mut list) = read_list(WIDGETS_KEY) else {
         return DEFAULT_WIDGETS.iter().map(|s| (*s).to_owned()).collect();
     };
     let known = read_list(KNOWN_KEY).unwrap_or_else(|| FIRST_WIDGETS.iter().map(|s| (*s).to_owned()).collect());
@@ -157,15 +157,15 @@ pub fn Overview() -> impl IntoView {
 
     view! {
         <div class="page" data-page="overview">
+            <Alerts />
             <div class="row">
-                <Hero customizing=customizing active_count=Signal::derive(move || active.with(Vec::len)) />
+                <Hero customizing=customizing />
                 <SpeedCard />
             </div>
-            <Alerts />
             <Show when=move || customizing.get()>
                 <section class="panel enter" aria-label="Customize widgets">
                     <div class="panel-head">
-                        <h2>"Customize home widgets"</h2>
+                        <h2>"Customize this page"</h2>
                         <div class="actions">
                             <button
                                 class="more"
@@ -187,14 +187,14 @@ pub fn Overview() -> impl IntoView {
                                     active.set(def);
                                 }
                             >
-                                "Reset default"
+                                "Reset"
                             </button>
                             <button class="primary small" type="button" on:click=move |_| customizing.set(false)>
                                 "Done"
                             </button>
                         </div>
                     </div>
-                    <p class="note">"Drag any widget card directly to rearrange it, or toggle widgets below. Layout transitions use weaver-layout springs."</p>
+                    <p class="note">"Press a name to show or hide it. Move a widget with its buttons, or drag it with a mouse."</p>
                     <div class="filters" role="group" aria-label="Available widgets">
                         {ALL_WIDGETS
                             .iter()
@@ -216,7 +216,15 @@ pub fn Overview() -> impl IntoView {
                     </div>
                 </section>
             </Show>
-            <div class="row" id="widgets-grid">
+            <Show when=move || active.with(Vec::is_empty) && !customizing.get()>
+                <section class="panel enter" aria-label="Widgets">
+                    <p class="empty">"Nothing is shown here. Choose what you want to see on this page."</p>
+                    <div class="actions">
+                        <button class="primary" type="button" on:click=move |_| customizing.set(true)>"Choose widgets"</button>
+                    </div>
+                </section>
+            </Show>
+            <div class="row" id="widgets-grid" hidden=move || active.with(Vec::is_empty)>
                 <For each=move || active.get() key=|id| id.clone() let:id>
                     {
                         let slot_class = if full_width_widget(&id) {
@@ -261,7 +269,8 @@ pub fn Overview() -> impl IntoView {
                                 class=slot_class
                                 class:dragging=move || dragging.with(|d| d.as_deref() == Some(id_active.as_str()))
                                 data-widget=id.clone()
-                                draggable="true"
+                                // Only then: at other times a drag selects text.
+                                draggable=move || customizing.get().to_string()
                                 on:dragstart=move |_| {
                                     dragging.set(Some(id_drag.clone()));
                                     reorder.update_value(|r| r.start(id_drag.clone()));
@@ -320,7 +329,7 @@ pub fn Overview() -> impl IntoView {
                                                 "Move →"
                                             </button>
                                             <button
-                                                class="more danger"
+                                                class="more"
                                                 type="button"
                                                 on:click={
                                                     let id_hide = id_hide.clone();
@@ -350,7 +359,7 @@ pub fn Overview() -> impl IntoView {
 /// The headline and the line under it: how things are, in words.
 fn story() -> (String, String) {
     let store = store();
-    if !store.online.get() {
+    if store.away.get() {
         let status = if store.ever_online.get() {
             "Trying again. If you just applied a change, the earlier settings come back within a minute."
         } else {
@@ -367,8 +376,9 @@ fn story() -> (String, String) {
     store.snap.with(|snap| {
         let internet = &snap.internet;
         let online = snap.devices.iter().filter(|d| d.online).count();
-        let fresh = snap.devices.iter().filter(|d| d.is_new).count();
-        if snap.alerts.iter().any(|a| a.key == "setup") {
+        // Those listed above it, not a visitor's phone that has left again.
+        let fresh = snap.open_alerts().filter(|a| a.key.starts_with("new:")).count();
+        if snap.has_alert("setup") {
             (
                 "Let's set this router up.".into(),
                 "Choose the internet port and a home port in Settings, then apply. Until then Beacon only watches.".into(),
@@ -395,7 +405,8 @@ fn story() -> (String, String) {
             let headline = match online {
                 0 => "Online. Nobody is home.".to_owned(),
                 1 => "Online. One device is home.".to_owned(),
-                n => format!("Online. {n} devices are home."),
+                // Held together, so a line never ends on the number.
+                n => format!("Online. {n}\u{a0}devices are home."),
             };
             let mut status = match internet.latency_ms {
                 Some(ms) => format!("The internet answers in {ms:.0} ms."),
@@ -407,10 +418,14 @@ fn story() -> (String, String) {
                     TunnelUse::Chosen => " The devices you chose go out through the remote server.",
                 });
             }
-            status.push_str(match fresh {
-                0 => " Nothing needs you.",
-                1 => " One device you have not seen before has joined.",
-                _ => " Some devices you have not seen before have joined.",
+            // Not "nothing needs you" beside a list of things that do.
+            let problems = snap.open_alerts().filter(|a| !a.key.starts_with("new:")).count();
+            status.push_str(match (problems, fresh) {
+                (0, 0) => " Nothing needs you.",
+                (0, 1) => " One device you have not seen before has joined.",
+                (0, _) => " Some devices you have not seen before have joined.",
+                (1, _) => " One thing needs a look.",
+                _ => " A few things need a look.",
             });
             (headline, status)
         }
@@ -418,7 +433,7 @@ fn story() -> (String, String) {
 }
 
 #[component]
-fn Hero(customizing: RwSignal<bool>, active_count: Signal<usize>) -> impl IntoView {
+fn Hero(customizing: RwSignal<bool>) -> impl IntoView {
     let store = store();
     let story = Memo::new(move |_| story());
     let host = move || store.snap.with(|s| if s.host.is_empty() { "Beacon".to_owned() } else { s.host.clone() });
@@ -444,9 +459,12 @@ fn Hero(customizing: RwSignal<bool>, active_count: Signal<usize>) -> impl IntoVi
                         class="chip"
                         class:solid=move || customizing.get()
                         type="button"
+                        id="customize"
+                        aria-pressed=move || customizing.get().to_string()
                         on:click=move |_| customizing.update(|v| *v = !*v)
                     >
-                        {move || format!("Widgets ({}/{})", active_count.get(), ALL_WIDGETS.len())}
+                        <Icon name="sliders-horizontal" />
+                        "Customize"
                     </button>
                     <span class="chip" id="demo" hidden=move || !store.demo.get()>"Simulated network"</span>
                 </div>
@@ -555,7 +573,7 @@ fn Figures() -> impl IntoView {
                 .count()
         })
     };
-    let setup = move || snap.with(|s| s.alerts.iter().any(|a| a.key == "setup"));
+    let setup = move || snap.with(|s| s.has_alert("setup"));
     view! {
         <section class="stats" aria-label="Network">
             <a class="stat s1 enter" style="--i:2" href="#devices">
@@ -575,7 +593,7 @@ fn Figures() -> impl IntoView {
                     <small id="block-of">{move || format!("% of {} lookups", snap.with(|s| fmt::count(s.dns.queries)))}</small>
                 </div>
                 <div class="meter">
-                    <div class="meter-fill" id="block-bar" style:transform=move || format!("scaleX({:.4})", bar.get().clamp(0.0, 1.0))></div>
+                    <div class="meter-fill" id="block-bar" style:transform=move || fmt::filled(bar.get().max(0.0))></div>
                 </div>
             </a>
             <Stat tone="s3 enter" label="Latency">
@@ -627,87 +645,88 @@ fn Figures() -> impl IntoView {
     }
 }
 
-/// What needs the person, worst first.
+/// What needs the person, worst first. More than one folds into a single
+/// line, so a busy day does not push the page away.
 #[component]
 fn Alerts() -> impl IntoView {
     let store = store();
     let expanded = RwSignal::new(false);
-    let keys = move || store.snap.with(|s| s.alerts.iter().map(|a| a.key.clone()).collect::<Vec<_>>());
-    let summary = move || {
-        store.snap.with(|s| {
-            let total = s.alerts.len();
-            let new_count = s.alerts.iter().filter(|a| a.key.starts_with("new:")).count();
-            let has_critical = s.alerts.iter().any(|a| a.level == Level::Critical);
-            let worst = s.alerts.first().map(|a| a.text.clone()).unwrap_or_default();
-            (total, new_count, has_critical, worst)
-        })
-    };
-    let mark_all_fine = move |_| {
-        let macs: Vec<String> = store.snap.with(|s| {
-            s.alerts
-                .iter()
-                .filter_map(|a| a.key.strip_prefix("new:").map(str::to_owned))
-                .collect()
-        });
-        for mac in macs {
-            store.request(ClientMsg::SeenDevice { mac });
+    // Memos, so a snapshot that changes none of this leaves the markup alone.
+    let keys = Memo::new(move |_| {
+        store.snap.with(|s| s.open_alerts().map(|a| a.key.clone()).collect::<Vec<_>>())
+    });
+    let critical = Memo::new(move |_| store.snap.with(|s| s.open_alerts().any(|a| a.level == Level::Critical)));
+    let folds = Memo::new(move |_| keys.with(|keys| keys.len() > 1));
+    let listed = move || !folds.get() || expanded.get();
+    // Said aloud once, when a problem turns up or gets worse while the page
+    // is open.
+    let news = RwSignal::new(String::new());
+    let levels = Memo::new(move |_| {
+        store.snap.with(|s| s.open_alerts().map(|a| (a.key.clone(), a.level)).collect::<HashMap<_, _>>())
+    });
+    Effect::new(move |before: Option<HashMap<String, Level>>| {
+        let now = levels.get();
+        if let Some(before) = before.filter(|_| store.entered.get_untracked()) {
+            let fresh: Vec<String> = store.snap.with_untracked(|s| {
+                s.open_alerts()
+                    .filter(|a| before.get(&a.key).is_none_or(|level| a.level > *level))
+                    .map(|a| a.text.clone())
+                    .collect()
+            });
+            // Emptied otherwise, or the same words would not be said again.
+            news.set(fresh.join(" "));
         }
-        expanded.set(false);
-    };
+        now
+    });
     view! {
-        <section class="alerts" id="alerts" aria-label="Needs you" hidden=move || keys().is_empty()>
-            <Show
-                when=move || { keys().len() > 1 }
-                fallback=move || {
-                    view! {
-                        <div class="alert-list">
-                            <For each=keys key=|key| key.clone() let:key>
-                                <Alert key=key />
-                            </For>
-                        </div>
-                    }
-                }
-            >
-                {move || {
-                    let (total, new_count, has_critical, _) = summary();
-                    let pill_class = if has_critical { "alert-pill critical" } else { "alert-pill" };
-                    let label = if new_count == total {
-                        format!("{total} new devices joined")
-                    } else if new_count > 0 {
-                        format!("{total} alerts · {new_count} new devices")
-                    } else {
-                        format!("{total} alerts need attention")
-                    };
-                    view! {
-                        <div class=pill_class>
-                            <Icon name=Signal::derive(|| "bell") />
-                            <span class="grow">{label}</span>
-                            <span class="actions">
-                                <button
-                                    class="more"
-                                    type="button"
-                                    on:click=move |_| expanded.update(|v| *v = !*v)
-                                >
-                                    {move || if expanded.get() { "Hide" } else { "Show all" }}
-                                </button>
-                                <Show when=move || { summary().1 > 0 }>
-                                    <button class="more" type="button" on:click=mark_all_fine>
-                                        "Mark all fine"
-                                    </button>
-                                </Show>
-                            </span>
-                        </div>
-                        <Show when=move || expanded.get()>
-                            <div class="alert-list">
-                                <For each=keys key=|key| key.clone() let:key>
-                                    <Alert key=key />
-                                </For>
-                            </div>
-                        </Show>
-                    }
-                }}
+        <p class="sr" role="status">{move || news.get()}</p>
+        <section class="alerts" id="alerts" aria-label="Needs you" hidden=move || keys.with(Vec::is_empty)>
+            <Show when=move || folds.get()>
+                <div class="alert" class:critical=move || critical.get() id="alerts-sum">
+                    <Icon name="bell" />
+                    <span class="grow">{move || keys.with(|keys| alerts_in_words(keys))}</span>
+                    <span class="actions">
+                        <button
+                            class="more"
+                            type="button"
+                            data-act="unfold"
+                            aria-expanded=move || expanded.get().to_string()
+                            on:click=move |_| expanded.update(|v| *v = !*v)
+                        >
+                            {move || if expanded.get() { "Show fewer" } else { "Show all" }}
+                        </button>
+                        <button
+                            class="more"
+                            type="button"
+                            data-act="dismiss-all"
+                            on:click=move |_| {
+                                expanded.set(false);
+                                store.dismiss_alerts(keys.get_untracked());
+                            }
+                        >
+                            "Dismiss all"
+                        </button>
+                    </span>
+                </div>
+            </Show>
+            <Show when=listed>
+                <For each=move || keys.get() key=|key| key.clone() let:key>
+                    <Alert key=key />
+                </For>
             </Show>
         </section>
+    }
+}
+
+/// "2 problems and 1 new device".
+fn alerts_in_words(keys: &[String]) -> String {
+    let new = keys.iter().filter(|key| key.starts_with("new:")).count();
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let devices = count(new, "new device", "new devices");
+    match keys.len() - new {
+        0 => format!("{devices} joined."),
+        n if new == 0 => format!("{} to look at.", count(n, "thing", "things")),
+        n => format!("{} to look at, and {devices}.", count(n, "thing", "things")),
     }
 }
 
@@ -716,54 +735,67 @@ fn Alert(key: String) -> impl IntoView {
     let store = store();
     let alert = Memo::new({
         let key = key.clone();
-        move |_| store.snap.with(|s| s.alerts.iter().find(|a| a.key == key).cloned())
+        move |_| store.snap.with(|s| s.alerts.iter().find(|a| a.key == key).map(|a| (a.level, a.text.clone())))
     });
-    let level = move || alert.with(|a| a.as_ref().map_or(Level::Info, |a| a.level));
+    let level = move || alert.with(|a| a.as_ref().map_or(Level::Info, |a| a.0));
     let class = move || match level() {
         Level::Critical => "alert critical",
         Level::Warn => "alert",
         Level::Info => "alert info",
     };
-    let icon = Signal::derive(move || if level() == Level::Info { "circle-help" } else { "triangle-alert" });
-    let actions = if let Some(mac) = key.strip_prefix("new:") {
-        let mac = mac.to_owned();
-        let (block_mac, seen_mac) = (mac.clone(), mac.clone());
+    let icon = Signal::derive(move || match level() {
+        Level::Critical => "octagon-alert",
+        Level::Warn => "triangle-alert",
+        Level::Info => "info",
+    });
+    let link = |href: String, text: &'static str| view! { <a class="more" href=href>{text}</a> }.into_any();
+    let (id, mac) = (key.clone(), key.strip_prefix("new:").map(str::to_owned));
+    let ways = if let Some(mac) = mac.clone() {
+        let key = key.clone();
         view! {
-            <span class="actions">
-                <a class="more" href=format!("#device/{mac}")>"Look at it"</a>
-                <button
-                    class="more"
-                    type="button"
-                    data-act="block"
-                    on:click=move |_| {
-                        let name = store.device(&block_mac).map(|d| d.name).unwrap_or_default();
-                        store.edit(|draft| draft.rule_mut(&block_mac).blocked = true);
-                        store.request(ClientMsg::SeenDevice { mac: block_mac.clone() });
-                        store.say(&format!("{name} will be blocked once you apply."));
+            {link(format!("#device/{mac}"), "Look at it")}
+            <button
+                class="more"
+                type="button"
+                data-act="block"
+                on:click=move |_| {
+                    let name = store.device(&mac).map(|d| d.name).unwrap_or_default();
+                    store.edit(|draft| draft.rule_mut(&mac).blocked = true);
+                    if !store.online.get_untracked() {
+                        return;
                     }
-                >
-                    "Block"
-                </button>
-                <button class="more" type="button" data-act="seen" on:click=move |_| store.request(ClientMsg::SeenDevice { mac: seen_mac.clone() })>
-                    "It is fine"
-                </button>
-            </span>
+                    store.request(ClientMsg::DismissAlerts { keys: vec![key.clone()] });
+                    store.say(&format!("{name} will be blocked once you apply."));
+                }
+            >
+                "Block"
+            </button>
         }
             .into_any()
     } else if key == "setup" {
-        view! { <span class="actions"><a class="more" href="#settings/internet">"Open Settings"</a></span> }.into_any()
+        link("#settings/internet".into(), "Open Settings")
     } else if key.starts_with("budget") {
-        view! { <span class="actions"><a class="more" href="#settings/budget">"Data budget"</a></span> }.into_any()
+        link("#settings/budget".into(), "Data budget")
     } else if key == "tunnel" {
-        view! { <span class="actions"><a class="more" href="#settings/server">"Remote server"</a></span> }.into_any()
+        link("#settings/server".into(), "Remote server")
     } else {
         ().into_any()
     };
     view! {
-        <div class=class>
+        <div class=class data-alert=id>
             <Icon name=icon />
-            <span class="grow">{move || alert.with(|a| a.as_ref().map(|a| a.text.clone()).unwrap_or_default())}</span>
-            {actions}
+            <span class="grow">{move || alert.with(|a| a.as_ref().map(|a| a.1.clone()).unwrap_or_default())}</span>
+            <span class="actions">
+                {ways}
+                <button
+                    class="more"
+                    type="button"
+                    data-act="dismiss"
+                    on:click=move |_| store.dismiss_alerts(vec![key.clone()])
+                >
+                    {if mac.is_some() { "It is fine" } else { "Dismiss" }}
+                </button>
+            </span>
         </div>
     }
 }
@@ -862,7 +894,7 @@ fn Talkers() -> impl IntoView {
                                     <span class="sub">{read(|d| format!("{} · {}", d.ip, medium_word(d)))}</span>
                                 </span>
                                 <span class="bar" aria-hidden="true">
-                                    <i style:transform=move || format!("scaleX({:.3})", bar_spring.get().clamp(0.02, 1.0))></i>
+                                    <i style:transform=move || fmt::filled(bar_spring.get().max(0.02))></i>
                                 </span>
                                 <span class="rate">{move || fmt::rate(rate_spring.get().max(0.0))}</span>
                             </a>
@@ -915,7 +947,12 @@ fn Links() -> impl IntoView {
                                 if !link.address.is_empty() {
                                     detail.push_str(&format!(" · {}", link.address));
                                 }
-                                (title, tag, detail, link.up, link.up && link.role == Role::Internet)
+                                let class = match (link.role, link.up) {
+                                    (Role::Internet, true) => "tag on",
+                                    (Role::Internet, false) => "tag bad",
+                                    _ => "tag",
+                                };
+                                (title, tag, detail, link.up, class)
                             })
                         };
                         view! {
@@ -925,7 +962,7 @@ fn Links() -> impl IntoView {
                                     <b>{move || words().0}</b>
                                     <span class="sub">{move || words().2}</span>
                                 </span>
-                                <span class=move || if words().4 { "tag on" } else { "tag" }>{move || words().1}</span>
+                                <span class=move || words().4>{move || words().1}</span>
                             </div>
                         }
                     }
@@ -1066,7 +1103,7 @@ fn BudgetWidget() -> impl IntoView {
                     {move || format!(" · {}", budget::state_word(status.with(|b| b.state)))}
                 </p>
                 <div class="meter">
-                    <div class="meter-fill" id="budget-widget-bar" style:transform=move || format!("scaleX({:.4})", share.get().clamp(0.0, 1.0))></div>
+                    <div class="meter-fill" id="budget-widget-bar" style:transform=move || fmt::filled(share.get().max(0.0))></div>
                 </div>
                 <p class="note">
                     {move || {
@@ -1116,18 +1153,18 @@ fn DnsShieldWidget() -> impl IntoView {
             <dl class="facts">
                 <dt>"Lookups today"</dt>
                 <dd>{move || format!("{} ({} blocked)", fmt::count(queries_s.get().max(0.0).round() as u64), fmt::count(blocked_s.get().max(0.0).round() as u64))}</dd>
-                <dt>"Blocklist domains"</dt>
+                <dt>"Names on the lists"</dt>
                 <dd>{move || fmt::count(listed_s.get().max(0.0).round() as u64)}</dd>
-                <dt>"Upstream resolvers"</dt>
+                <dt>"Looked up at"</dt>
                 <dd class="mono">{upstream}</dd>
-                <dt>"Local DNS records"</dt>
-                <dd>{move || format!("{} configured", records_count())}</dd>
+                <dt>"Local names"</dt>
+                <dd>{move || records_count().to_string()}</dd>
             </dl>
             <div class="list">
                 <div class="setrow">
                     <div class="setrow-text">
                         <b>"Block ads and trackers"</b>
-                        <p>"Stops known ad and telemetry domains across all home devices."</p>
+                        <p>"For every device on the network."</p>
                     </div>
                     <Switch
                         label="Block ads and trackers"
@@ -1141,7 +1178,7 @@ fn DnsShieldWidget() -> impl IntoView {
                 <div class="setrow">
                     <div class="setrow-text">
                         <b>"Block adult sites"</b>
-                        <p>"Filters adult domains network-wide."</p>
+                        <p>"For every device on the network."</p>
                     </div>
                     <Switch
                         label="Block adult sites"
@@ -1182,25 +1219,27 @@ fn DhcpPoolWidget() -> impl IntoView {
     let active_s = Spring::follow(0.0, "default", move || stats().8 as f64);
     let ratio_s = Spring::follow(0.0, "default", move || stats().10);
     view! {
-        <section class="panel grow2 enter" style="--i:5" aria-label="DHCP pool">
+        <section class="panel grow2 enter" style="--i:5" aria-label="Addresses at home">
             <div class="panel-head">
-                <h2>"DHCP & subnet"</h2>
-                <a class="more" href="#settings/lan">"Home network"</a>
+                <h2>"Addresses at home"</h2>
+                <a class="more" href="#settings/home">"Home network"</a>
             </div>
             <dl class="facts">
                 <dt>"Router address"</dt>
                 <dd class="mono">{move || format!("{}/{}", stats().0, stats().1)}</dd>
-                <dt>"Upstream gateway"</dt>
+                <dt>"Provider's gateway"</dt>
                 <dd class="mono">{move || if stats().7.is_empty() { "Direct".to_owned() } else { stats().7 }}</dd>
-                <dt>"DHCP range"</dt>
-                <dd class="mono">{move || format!("{} – {} ({}h lease)", stats().3, stats().4, stats().5)}</dd>
-                <dt>"Pool usage"</dt>
-                <dd>{move || format!("{:.0} active of {} addresses ({} reserved)", active_s.get().max(0.0), stats().9, stats().6)}</dd>
+                <dt>"Handed out"</dt>
+                <dd class="mono">{move || format!("{} to {}", stats().3, stats().4)}</dd>
+                <dt>"Kept for"</dt>
+                <dd>{move || fmt::duration(u64::from(stats().5) * 3600)}</dd>
+                <dt>"In use"</dt>
+                <dd>{move || format!("{:.0} of {} addresses, {} reserved", active_s.get().max(0.0), stats().9, stats().6)}</dd>
                 <dt>"Local domain"</dt>
                 <dd class="mono">{move || format!(".{}", stats().2)}</dd>
             </dl>
             <div class="meter">
-                <div class="meter-fill" style:transform=move || format!("scaleX({:.3})", ratio_s.get().clamp(0.0, 1.0))></div>
+                <div class="meter-fill" style:transform=move || fmt::filled(ratio_s.get().max(0.0))></div>
             </div>
         </section>
     }
@@ -1232,13 +1271,13 @@ fn WifiApWidget() -> impl IntoView {
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="Access points and Wi-Fi">
             <div class="panel-head">
-                <h2>"Access points & Wi-Fi"</h2>
+                <h2>"Access points and Wi-Fi"</h2>
                 <a class="more" href="#devices">"Devices"</a>
             </div>
             <p class="note">
                 {move || {
                     let (w, c) = counts();
-                    format!("{w} wireless clients and {c} wired infrastructure nodes online.")
+                    format!("{} on Wi-Fi and {c} on cable are online.", fmt::plural(w, "device"))
                 }}
             </p>
             <div class="list">
@@ -1264,6 +1303,9 @@ fn WifiApWidget() -> impl IntoView {
                     }
                 </For>
             </div>
+            <Show when=move || infra().is_empty()>
+                <p class="empty">"Mark a device as an access point on its page to see it here."</p>
+            </Show>
         </section>
     }
 }
@@ -1288,14 +1330,19 @@ fn FirewallWidget() -> impl IntoView {
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="Firewall and port forwards">
             <div class="panel-head">
-                <h2>"Firewall & forwards"</h2>
-                <a class="more" href="#settings/firewall">"Firewall"</a>
+                <h2>"Firewall and forwards"</h2>
+                <a class="more" href="#firewall">"Firewall"</a>
             </div>
             <dl class="facts">
                 <dt>"Active connections"</dt>
                 <dd>{move || fmt::count(conns_s.get().max(0.0).round() as u64)}</dd>
-                <dt>"WAN packets dropped"</dt>
-                <dd>{move || format!("{} since midnight", fmt::count(dropped_s.get().max(0.0).round() as u64))}</dd>
+                <dt>"Dropped from the internet"</dt>
+                <dd>
+                    {move || {
+                        let packets = dropped_s.get().max(0.0).round() as u64;
+                        format!("{} {} today", fmt::count(packets), if packets == 1 { "packet" } else { "packets" })
+                    }}
+                </dd>
                 <dt>"Port forwards"</dt>
                 <dd>{move || format!("{} active", summary().0)}</dd>
                 <dt>"Custom rules"</dt>
@@ -1315,9 +1362,9 @@ fn LookupsWidget() -> impl IntoView {
         store.lookups.with(|list| list.iter().take(5).cloned().collect::<Vec<_>>())
     };
     view! {
-        <section class="panel grow2 enter" style="--i:5" aria-label="Live DNS lookups">
+        <section class="panel grow2 enter" style="--i:5" aria-label="Latest lookups">
             <div class="panel-head">
-                <h2>"Live DNS lookups"</h2>
+                <h2>"Latest lookups"</h2>
                 <button class="more" type="button" on:click=move |_| store.request(ClientMsg::Lookups)>
                     "Refresh"
                 </button>
@@ -1335,7 +1382,7 @@ fn LookupsWidget() -> impl IntoView {
                     </div>
                 </For>
                 <Show when=move || recent().is_empty()>
-                    <p class="empty">"No recent DNS queries recorded yet."</p>
+                    <p class="empty">"No lookups yet."</p>
                 </Show>
             </div>
         </section>
@@ -1349,20 +1396,20 @@ fn VpnWidget() -> impl IntoView {
         store.draft.with(|c| (c.vpn.enabled, c.vpn.port, c.vpn.address.clone(), c.vpn.peers.len()))
     };
     view! {
-        <section class="panel grow2 enter" style="--i:5" aria-label="WireGuard VPN">
+        <section class="panel grow2 enter" style="--i:5" aria-label="VPN">
             <div class="panel-head">
-                <h2>"WireGuard VPN"</h2>
+                <h2>"VPN"</h2>
                 <a class="more" href="#settings/vpn">"Configure VPN"</a>
             </div>
             <dl class="facts">
                 <dt>"Status"</dt>
                 <dd>{move || if vpn_info().0 { "Enabled" } else { "Off" }}</dd>
-                <dt>"UDP port"</dt>
+                <dt>"Port"</dt>
                 <dd class="mono">{move || vpn_info().1.to_string()}</dd>
-                <dt>"VPN subnet"</dt>
+                <dt>"Router's address in it"</dt>
                 <dd class="mono">{move || vpn_info().2}</dd>
-                <dt>"Configured peers"</dt>
-                <dd>{move || format!("{} peers", vpn_info().3)}</dd>
+                <dt>"Devices"</dt>
+                <dd>{move || vpn_info().3}</dd>
             </dl>
         </section>
     }
@@ -1374,10 +1421,10 @@ fn QuickActionsWidget() -> impl IntoView {
     view! {
         <section class="panel grow2 enter" style="--i:5" aria-label="Quick actions">
             <div class="panel-head">
-                <h2>"Quick actions & files"</h2>
+                <h2>"Quick actions"</h2>
                 <a class="more" href="#settings/system">"System"</a>
             </div>
-            <p class="note">"Inspect the live system configs Beacon generates or run quick diagnostics."</p>
+            <p class="note">"Check the connection, or see the files Beacon writes."</p>
             <div class="actions">
                 <button
                     class="more"

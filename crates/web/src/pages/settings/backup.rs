@@ -58,10 +58,10 @@ pub fn Backup() -> impl IntoView {
         }
     };
     view! {
-        <Panel title="Config file (config.json)">
-            <p>"Edit the entire router configuration as JSON right here, or edit /etc/beacon/config.json on the server and run systemctl reload beacon."</p>
+        <Panel title="All settings as text">
+            <p>"Every setting in one place, to edit here or keep a copy of. A copy holds your keys and passwords. On the router itself they are in /etc/beacon/config.json; run systemctl reload beacon after changing that."</p>
             <label class="field">
-                <span class="field-label">"Live draft JSON"</span>
+                <span class="field-label">"The draft, as JSON"</span>
                 <textarea
                     node_ref=editor_ref
                     id="live-config-json"
@@ -71,13 +71,13 @@ pub fn Backup() -> impl IntoView {
             </label>
             <div class="actions">
                 <button class="primary small" type="button" on:click=apply_editor>
-                    "Load edited JSON into draft"
+                    "Load into the draft"
                 </button>
                 <button class="more" type="button" on:click=reset_editor>
-                    "Reset to current draft"
+                    "Undo my edits"
                 </button>
-                <FileButton label="Show full export (with keys)" kind=FileKind::Export draft=true />
-                <button class="more" type="button" data-act="import" on:click=import>"Import from clipboard"</button>
+                <FileButton label="Show a copy of the settings" kind=FileKind::Export draft=true />
+                <button class="more" type="button" data-act="import" on:click=import>"Load a copy"</button>
             </div>
         </Panel>
         <Panel title="What Beacon writes">

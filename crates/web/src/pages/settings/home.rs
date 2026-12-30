@@ -11,14 +11,6 @@ use super::wired_ports;
 #[component]
 pub fn Home() -> impl IntoView {
     let store = store();
-    let hint = move || {
-        let available: Vec<String> = wired_ports().into_iter().map(|(name, _)| name).collect();
-        if available.is_empty() {
-            "Separate several with commas.".to_owned()
-        } else {
-            format!("Separate several with commas. This machine has: {}.", available.join(", "))
-        }
-    };
     let handed = move || store.snap.with(|s| s.devices.iter().filter(|d| d.online).count());
     let reserved = move || {
         store.draft.with(|d| {
@@ -32,6 +24,20 @@ pub fn Home() -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     };
+    // The ports this machine has, and those chosen that it does not have
+    // now, such as an adapter that was pulled out: they can be switched off.
+    let ports = Memo::new(move |_| {
+        let mut ports = wired_ports();
+        if !ports.is_empty() {
+            for name in store.draft.with(|d| d.lan.ifaces.clone()) {
+                if ports.iter().all(|(port, _)| *port != name) {
+                    let label = format!("{name} (not found)");
+                    ports.push((name, label));
+                }
+            }
+        }
+        ports
+    });
     let toggle_port = move |port: String| {
         store.edit(|draft| {
             if let Some(pos) = draft.lan.ifaces.iter().position(|p| *p == port) {
@@ -93,12 +99,13 @@ pub fn Home() -> impl IntoView {
                 />
                 <TextField label="Local name ending" bind=bind!(lan.domain) />
             </div>
-            <Show when=move || !wired_ports().is_empty()>
+            <Show when=move || !ports.with(Vec::is_empty)>
                 <div class="field">
-                    <span class="field-label">"Click ports to bridge into the home network"</span>
+                    <span class="field-label">"Wired ports for the house"</span>
                     <div class="filters" role="group" aria-label="Home ports">
                         {move || {
-                            wired_ports()
+                            ports
+                                .get()
                                 .into_iter()
                                 .map(|(name, label)| {
                                     let name_check = name.clone();
@@ -117,9 +124,13 @@ pub fn Home() -> impl IntoView {
                                 .collect_view()
                         }}
                     </div>
+                    <small>"The ports chosen here work as one switch."</small>
                 </div>
             </Show>
-            <ListField label="Wired ports for the house" hint=hint bind=bind!(lan.ifaces) />
+            // By name only while Beacon has not seen the machine's ports.
+            <Show when=move || ports.with(Vec::is_empty)>
+                <ListField label="Wired ports for the house" hint="Separate several with commas." bind=bind!(lan.ifaces) />
+            </Show>
         </Panel>
         <Panel title="Addresses" tag=move || format!("{} in use", handed())>
             <div>
@@ -153,7 +164,7 @@ pub fn Home() -> impl IntoView {
                                     view! {
                                         <a class="item" href=format!("#device/{mac}")>
                                             <span class="grow"><b>{name}</b><span class="sub mono">{mac.clone()}</span></span>
-                                            <span class="tag">{ip}</span>
+                                            <span class="mono">{ip}</span>
                                         </a>
                                     }
                                 })

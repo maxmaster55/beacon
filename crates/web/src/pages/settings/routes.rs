@@ -6,7 +6,7 @@ use leptos::prelude::*;
 
 use crate::store::store;
 use crate::ui::sheet::{read, SheetText};
-use crate::ui::{Panel, Switch};
+use crate::ui::{Empty, Icon, Panel, Switch};
 
 #[component]
 pub fn Routes() -> impl IntoView {
@@ -50,8 +50,9 @@ pub fn Routes() -> impl IntoView {
                                     <b class="mono">{move || route.with(|r| r.dest.clone())}</b>
                                     <span class="sub">{move || route.with(|r| format!("through {}", r.via))}</span>
                                 </span>
+                                <span class="end">
                                 <button
-                                    class="more"
+                                    class="more danger"
                                     type="button"
                                     data-act="remove-route"
                                     on:click=move |_| store.edit(|d| d.routes.retain(|r| r.id != id))
@@ -69,13 +70,20 @@ pub fn Routes() -> impl IntoView {
                                         })
                                     })
                                 />
+                                </span>
                             </div>
                         }
                     }
                 </For>
             </div>
+            <Show when=move || ids().is_empty()>
+                <Empty text="No routes." />
+            </Show>
             <div class="actions">
-                <button class="more" type="button" data-act="add-route" on:click=add>"Add a route"</button>
+                <button class="primary small" type="button" data-act="add-route" on:click=add>
+                    <Icon name="plus" />
+                    "Add a route"
+                </button>
             </div>
         </Panel>
     }

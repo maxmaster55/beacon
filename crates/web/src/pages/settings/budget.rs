@@ -56,6 +56,15 @@ pub fn state_word(state: BudgetState) -> &'static str {
     }
 }
 
+/// The kind of tag that word goes on.
+pub fn state_kind(state: BudgetState) -> &'static str {
+    match state {
+        BudgetState::Fine => "",
+        BudgetState::Warn | BudgetState::Pace => "new",
+        BudgetState::Spent => "bad",
+    }
+}
+
 /// The budget as last reported; all zeros while it is off.
 pub fn status() -> Memo<BudgetStatus> {
     Memo::new(|_| store().snap.with(|s| s.budget.clone().unwrap_or_default()))
@@ -93,9 +102,9 @@ fn Period() -> impl IntoView {
         })
     };
     view! {
-        <Panel title="This period" tag=move || state_word(status.with(|b| b.state))>
-            <div class="meter" id="budget-bar">
-                <div class="meter-fill" style:transform=move || format!("scaleX({:.4})", share.get().clamp(0.0, 1.0))></div>
+        <Panel title="This period" tag=move || state_word(status.with(|b| b.state)) tag_kind=Signal::derive(move || state_kind(status.with(|b| b.state)))>
+            <div class="meter" id="budget-bar" class:bad=move || status.with(|b| b.state == BudgetState::Spent)>
+                <div class="meter-fill" style:transform=move || fmt::filled(share.get().max(0.0))></div>
             </div>
             <dl class="facts" id="budget-facts">
                 <dt>"Used"</dt>
@@ -110,7 +119,7 @@ fn Period() -> impl IntoView {
                 <dd>{move || status.with(|b| fmt::size(b.today_share))}</dd>
                 <dt>"Figure from"</dt>
                 <dd>{source}</dd>
-                <dt>"The router itself, apps and VPN"</dt>
+                <dt>"Router, apps and VPN"</dt>
                 <dd>{router}</dd>
             </dl>
         </Panel>
@@ -129,7 +138,7 @@ fn RunsLow() -> impl IntoView {
         Some(false) => "Full speed",
     };
     view! {
-        <Panel title="When it runs low" tag=tag>
+        <Panel title="When it runs low" tag=tag tag_kind=Signal::derive(move || if holding() { "bad" } else { "" })>
             <p>
                 "Once the allowance is used up, or a day has used its share (with the heavy-day warning on), Beacon can do more than warn. It lifts again at midnight, or when the period renews."
             </p>
@@ -286,7 +295,8 @@ fn Provider() -> impl IntoView {
                     </button>
                 </div>
             </Show>
-            <div class="form wide">
+            // Read from the provider, there is nothing to enter.
+            <div class="form wide" hidden=move || kind.get() != ProviderKind::None>
                 <label class="field">
                     <span class="field-label">"Left, GB"</span>
                     <input node_ref=remaining id="reading-remaining" type="text" inputmode="decimal" autocomplete="off" />
@@ -300,13 +310,19 @@ fn Provider() -> impl IntoView {
                     <input node_ref=renews id="reading-renews" type="date" />
                 </label>
             </div>
-            <div class="actions">
-                <button class="primary small" type="button" data-act="reading-use" on:click=use_figure>
+            <div class="actions" hidden=move || kind.get() != ProviderKind::None && !held()>
+                <button
+                    class="primary small"
+                    type="button"
+                    data-act="reading-use"
+                    hidden=move || kind.get() != ProviderKind::None
+                    on:click=use_figure
+                >
                     "Use this figure"
                 </button>
                 <Show when=held>
                     <button class="more" type="button" data-act="reading-forget" on:click=move |_| store.request(ClientMsg::ClearReading)>
-                        "Forget it"
+                        "Forget the figure"
                     </button>
                 </Show>
             </div>

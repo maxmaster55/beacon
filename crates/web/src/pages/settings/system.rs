@@ -58,7 +58,7 @@ pub fn System() -> impl IntoView {
             </form>
         </Panel>
         <Panel title="Appearance">
-            <p>"Four themes, Night being the dark one. The choice is kept on this device."</p>
+            <p>"OP Night and Night are the dark ones. The choice is kept on this device."</p>
             <ThemePicker large=true />
         </Panel>
         <Updates />

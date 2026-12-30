@@ -42,7 +42,7 @@ fn edit_details(change: impl FnOnce(&mut Tunnel)) {
         change(&mut draft.tunnel);
         draft.tunnel.enabled &= draft.tunnel.missing().is_none();
     });
-    if was_on && !store.draft.with_untracked(|d| d.tunnel.enabled) {
+    if was_on && store.online.get_untracked() && !store.draft.with_untracked(|d| d.tunnel.enabled) {
         store.say("Switched off until its details are filled in.");
     }
 }
@@ -70,6 +70,14 @@ fn Status() -> impl IntoView {
             (TunnelState::Up, Some(ms)) => format!("Connected · {ms:.0} ms"),
             (TunnelState::Up, None) => "Connected".to_owned(),
             (TunnelState::Down, _) => "Not answering".to_owned(),
+        })
+    };
+    let kind = move || {
+        status.with(|status| match status.state {
+            TunnelState::Off => "",
+            TunnelState::Connecting => "new",
+            TunnelState::Up => "on",
+            TunnelState::Down => "bad",
         })
     };
     let toggle = move |()| {
@@ -104,7 +112,7 @@ fn Status() -> impl IntoView {
     // What happens now is up to the settings in use, not the draft.
     let fallback = Memo::new(move |_| store.staged.with(|s| s.applied.tunnel.fallback));
     view! {
-        <Panel title="Remote server" tag=tag>
+        <Panel title="Remote server" tag=tag tag_kind=Signal::derive(kind)>
             <p>"Sends your home's traffic through a server you rent somewhere else. Websites see that server's address instead of yours, and your provider sees one encrypted connection."</p>
             <div>
                 <SetRow title="Use the remote server" about="Off means everything goes out the normal way.">

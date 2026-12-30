@@ -143,7 +143,7 @@ fn ForwardRow(id: u32, #[prop(into)] index: Signal<usize>) -> impl IntoView {
     let icon = Signal::derive(move || target.with(|t| icon_for(t.as_ref().map_or("", |(_, kind)| kind))));
     let path = move || format!("firewall.forwards.{}.enabled", index.get());
     view! {
-        <div class="item">
+        <div class="item wide">
             <Blob index=shape lively=enabled icon=icon />
             <span class="grow">
                 <b>{move || forward.with(|f| f.name.clone())}</b>
@@ -151,6 +151,7 @@ fn ForwardRow(id: u32, #[prop(into)] index: Signal<usize>) -> impl IntoView {
                     {move || forward.with(|f| format!("To {}", who(&f.to)))}
                 </span>
             </span>
+            <span class="more-facts">
             <span
                 class="route"
                 role="img"
@@ -167,6 +168,7 @@ fn ForwardRow(id: u32, #[prop(into)] index: Signal<usize>) -> impl IntoView {
             <button class="more" type="button" data-act="edit-forward" on:click=move |_| forward_sheet(Some(forward.get_untracked()), String::new())>
                 "Edit"
             </button>
+            </span>
             <Switch
                 label=move || format!("Forward {}", forward.with(|f| f.name.clone()))
                 on=enabled
@@ -207,6 +209,16 @@ pub fn forward_sheet(existing: Option<Forward>, to: String) {
     let (to_select, proto) = (NodeRef::<html::Select>::new(), NodeRef::<html::Select>::new());
     let number = |n: u16| if n == 0 { String::new() } else { n.to_string() };
     let shown = forward.clone();
+    // Both ports; one left empty on the device's side is the same.
+    let ports = move || {
+        let parse = |text: String| text.parse::<u16>().ok().filter(|port| *port > 0);
+        let port = parse(read(port)).ok_or("Enter the internet-side port, from 1 to 65535.")?;
+        let to_port = match read(to_port) {
+            text if text.is_empty() => port,
+            text => parse(text).ok_or("Enter the device's port, from 1 to 65535.")?,
+        };
+        Ok::<_, String>((port, to_port))
+    };
     let body = move || {
         let f = shown.clone();
         let id = f.id;
@@ -229,6 +241,7 @@ pub fn forward_sheet(existing: Option<Forward>, to: String) {
                             store.edit(|d| d.firewall.forwards.retain(|f| f.id != id));
                         }
                     >
+                        <Icon name="trash-2" />
                         "Remove this forward"
                     </button>
                 </Show>
@@ -241,17 +254,7 @@ pub fn forward_sheet(existing: Option<Forward>, to: String) {
         false,
         body,
         move || {
-            let parse = |text: String| text.parse::<u16>().ok().filter(|port| *port > 0);
-            let Some(port) = parse(read(port)) else {
-                return store.say("Enter the internet-side port, from 1 to 65535.");
-            };
-            let to_port = match read(to_port) {
-                text if text.is_empty() => port,
-                text => match parse(text) {
-                    Some(port) => port,
-                    None => return store.say("Enter the device's port, from 1 to 65535."),
-                },
-            };
+            let Ok((port, to_port)) = ports() else { return };
             let saved = Forward {
                 id: forward.id,
                 name: read(name),
@@ -270,6 +273,7 @@ pub fn forward_sheet(existing: Option<Forward>, to: String) {
             });
         },
     );
+    store.sheet.once(move || ports().map(|_| ()));
 }
 
 /// The built-in rules, in words: (action, bad, title, about).
@@ -304,7 +308,10 @@ fn Rules() -> impl IntoView {
         <section class="panel grow3 enter" style="--i:3" aria-label="Rules">
             <div class="panel-head">
                 <h2>"Rules between zones"</h2>
-                <button class="more" type="button" data-act="add-rule" on:click=move |_| rule_sheet(None)>"Add a rule"</button>
+                <button class="primary small" type="button" data-act="add-rule" on:click=move |_| rule_sheet(None)>
+                    <Icon name="plus" />
+                    "Add a rule"
+                </button>
             </div>
             <div class="list" id="rules">
                 {move || {
@@ -362,6 +369,7 @@ fn RuleRow(id: u32, #[prop(into)] index: Signal<usize>) -> impl IntoView {
                 <b>{move || rule.with(|r| r.name.clone())}</b>
                 <span class="sub">{move || words().2}</span>
             </span>
+            <span class="end">
             <button class="more" type="button" data-act="edit-rule" on:click=move |_| rule_sheet(Some(rule.get_untracked()))>"Edit"</button>
             <Switch
                 label=move || rule.with(|r| r.name.clone())
@@ -375,6 +383,7 @@ fn RuleRow(id: u32, #[prop(into)] index: Signal<usize>) -> impl IntoView {
                 })
                 attr:data-toggle=move || format!("firewall.rules.{}.enabled", index.get())
             />
+            </span>
         </div>
     }
 }
@@ -404,6 +413,10 @@ fn rule_sheet(existing: Option<Rule>) {
         NodeRef::<html::Select>::new(),
     );
     let shown = rule.clone();
+    let one_port = move || match read(port) {
+        text if text.is_empty() => Ok(0),
+        text => text.parse::<u16>().map_err(|_| "Enter a port from 1 to 65535, or nothing for any.".to_owned()),
+    };
     let body = move || {
         let r = shown.clone();
         let id = r.id;
@@ -447,6 +460,7 @@ fn rule_sheet(existing: Option<Rule>) {
                             store.edit(|d| d.firewall.rules.retain(|r| r.id != id));
                         }
                     >
+                        <Icon name="trash-2" />
                         "Remove this rule"
                     </button>
                 </Show>
@@ -459,13 +473,7 @@ fn rule_sheet(existing: Option<Rule>) {
         false,
         body,
         move || {
-            let port = match read(port) {
-                text if text.is_empty() => 0,
-                text => match text.parse::<u16>() {
-                    Ok(port) => port,
-                    Err(_) => return store.say("Enter a port from 1 to 65535, or nothing for any."),
-                },
-            };
+            let Ok(port) = one_port() else { return };
             let pick = |select| serde_json::Value::from(read_select(select));
             let saved = Rule {
                 id: rule.id,
@@ -488,4 +496,5 @@ fn rule_sheet(existing: Option<Rule>) {
             });
         },
     );
+    store.sheet.once(move || one_port().map(|_| ()));
 }

@@ -9,6 +9,8 @@ use leptos::html;
 use leptos::prelude::*;
 
 type OnOk = Box<dyn FnOnce() + Send + Sync>;
+/// Looks at what was typed, and says what is wrong with it.
+type Check = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 struct Spec {
     title: String,
@@ -23,6 +25,9 @@ struct Spec {
 pub struct Sheet {
     spec: RwSignal<Option<Spec>>,
     on_ok: StoredValue<Option<OnOk>>,
+    check: StoredValue<Option<Check>>,
+    /// Why the sheet did not close when the person confirmed.
+    wrong: RwSignal<Option<String>>,
     /// Counts sheets asked for, so closing one does not close the next.
     asked: StoredValue<u64>,
 }
@@ -32,6 +37,8 @@ impl Sheet {
         Sheet {
             spec: RwSignal::new(None),
             on_ok: StoredValue::new(None),
+            check: StoredValue::new(None),
+            wrong: RwSignal::new(None),
             asked: StoredValue::new(0),
         }
     }
@@ -48,6 +55,12 @@ impl Sheet {
         self.open(title.into(), ok, danger, true, ViewFn::from(body), Box::new(on_ok));
     }
 
+    /// The sheet just asked for closes only once `check` finds nothing wrong
+    /// with what was typed. Until then it says what is, and stays as it is.
+    pub fn once(self, check: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
+        self.check.set_value(Some(Box::new(check)));
+    }
+
     /// Shows something to read, with one button to close it.
     pub fn show<V: IntoView + 'static>(
         self,
@@ -60,6 +73,8 @@ impl Sheet {
     fn open(self, title: String, ok: &str, danger: bool, cancel: bool, body: ViewFn, on_ok: OnOk) {
         self.asked.update_value(|n| *n += 1);
         self.on_ok.set_value(Some(on_ok));
+        self.check.set_value(None);
+        self.wrong.set(None);
         self.spec.set(Some(Spec {
             title,
             ok: ok.to_owned(),
@@ -150,11 +165,13 @@ pub fn SheetHost(sheet: Sheet) -> impl IntoView {
         if let (true, Some(dialog)) = (showing, dialog.get()) {
             dialog.set_return_value("cancel");
             if !dialog.open() {
+                crate::store::store().toast.hold();
                 let _ = dialog.show_modal();
             }
         }
     });
     let on_close = move |_| {
+        crate::store::store().toast.release();
         let Some(element) = dialog.get_untracked() else { return };
         let confirmed = element.return_value() == "ok";
         let asked = sheet.asked.get_value();
@@ -169,6 +186,11 @@ pub fn SheetHost(sheet: Sheet) -> impl IntoView {
     };
     let on_submit = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
+        let verdict = sheet.check.with_value(|check| check.as_ref().map_or(Ok(()), |check| check()));
+        if let Err(text) = verdict {
+            sheet.wrong.set(Some(text));
+            return;
+        }
         if let Some(element) = dialog.get_untracked() {
             element.close_with_return_value("ok");
         }
@@ -181,6 +203,9 @@ pub fn SheetHost(sheet: Sheet) -> impl IntoView {
                 <div id="sheet-body" class="sheet-body">
                     {move || sheet.spec.with(|s| s.as_ref().map(|s| s.body.run()))}
                 </div>
+                <p class="form-note" id="sheet-wrong" role="alert" hidden=move || sheet.wrong.with(Option::is_none)>
+                    {move || sheet.wrong.get().unwrap_or_default()}
+                </p>
                 <div class="actions end">
                     <button
                         class="more"

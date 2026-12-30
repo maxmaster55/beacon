@@ -25,6 +25,8 @@ use crate::{net, session};
 const KEPT_EVENTS: usize = 60;
 /// How long a finished job stays before it leaves on its own.
 const JOB_LINGER: Duration = Duration::from_secs(6);
+/// How long the connection may be gone before the page says so.
+const AWAY_AFTER: Duration = Duration::from_secs(3);
 /// The protocol version this page last reloaded itself for, in session
 /// storage, so that a page and server that still differ after a reload do
 /// not reload for ever.
@@ -49,6 +51,9 @@ pub struct Store {
     pub phase: RwSignal<Phase>,
     pub online: RwSignal<bool>,
     pub ever_online: RwSignal<bool>,
+    /// Offline for long enough to say so. A phone that wakes up is offline
+    /// for a moment, which is not news.
+    pub away: RwSignal<bool>,
     /// The first snapshot has arrived, so figures are real.
     pub entered: RwSignal<bool>,
     pub route: RwSignal<Route>,
@@ -71,6 +76,10 @@ pub struct Store {
     pub jobs: RwSignal<Vec<Job>>,
     /// Jobs whose whole output is showing.
     pub jobs_open: RwSignal<Vec<u64>>,
+    /// Running jobs put out of sight; one that fails shows again.
+    pub jobs_hidden: RwSignal<Vec<u64>>,
+    /// Jobs that were over and left the page, or were over before it opened.
+    jobs_gone: StoredValue<Vec<u64>>,
     /// Seconds left to keep what was applied, counted down here.
     pub confirm_left: RwSignal<Option<u32>>,
     confirm_timer: StoredValue<Option<IntervalHandle>>,
@@ -97,6 +106,7 @@ impl Store {
             phase: RwSignal::new(Phase::Booting),
             online: RwSignal::new(false),
             ever_online: RwSignal::new(false),
+            away: RwSignal::new(false),
             entered: RwSignal::new(false),
             route,
             theme,
@@ -115,6 +125,8 @@ impl Store {
             hist_asked: StoredValue::new(0.0),
             jobs: RwSignal::new(Vec::new()),
             jobs_open: RwSignal::new(Vec::new()),
+            jobs_hidden: RwSignal::new(Vec::new()),
+            jobs_gone: StoredValue::new(Vec::new()),
             confirm_left: RwSignal::new(None),
             confirm_timer: StoredValue::new(None),
             toast: Toast::new(),
@@ -153,15 +165,33 @@ impl Store {
             return;
         }
         self.draft.set(draft.clone());
-        self.request(ClientMsg::SetDraft {
+        let sent = self.send(&ClientMsg::SetDraft {
             config: Box::new(draft),
         });
+        if !sent {
+            self.say("Not connected, so nothing changed. Try again in a moment.");
+            // After the page has shown the change, or what was typed would stay.
+            set_timeout(
+                move || self.draft.set(self.staged.with_untracked(|staged| staged.draft.clone())),
+                Duration::ZERO,
+            );
+        }
     }
 
     /// The device with this hardware address, as last reported.
     pub fn device(self, mac: &str) -> Option<Device> {
         self.snap
             .with_untracked(|snap| snap.devices.iter().find(|d| d.mac == mac).cloned())
+    }
+
+    /// Puts problems out of sight, on every device that opens Beacon.
+    pub fn dismiss_alerts(self, keys: Vec<String>) {
+        let only_devices = keys.iter().all(|key| key.starts_with("new:"));
+        if !self.send(&ClientMsg::DismissAlerts { keys }) {
+            self.say("Not connected, so nothing changed. Try again in a moment.");
+        } else if !only_devices {
+            self.say("Dismissed. It comes back only if it gets worse or happens again later.");
+        }
     }
 
     pub fn say(self, text: &str) {
@@ -188,8 +218,32 @@ impl Store {
                 self.tools.set(tools);
                 self.notify_url.set(notify_url);
                 self.events.set(events.into_iter().collect());
-                self.jobs
-                    .set(jobs.into_iter().filter(|j| j.state == JobState::Running).collect());
+                // Those still running, and those that ended while the
+                // connection was gone. Older ones were seen and dismissed.
+                // By title too: a server that restarted counts from 1 again.
+                let known: Vec<(u64, String)> =
+                    self.jobs.with_untracked(|jobs| jobs.iter().map(|j| (j.id, j.title.clone())).collect());
+                let (here, gone): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| {
+                    j.state == JobState::Running || known.iter().any(|(id, title)| *id == j.id && *title == j.title)
+                });
+                self.jobs.set(here);
+                self.jobs_gone.set_value(gone.into_iter().map(|j| j.id).collect());
+                // What was hidden or open is so only for a job that is still
+                // here, and a failure is shown.
+                let still = |id: &u64, running: bool| {
+                    self.jobs.with_untracked(|jobs| {
+                        jobs.iter().any(|j| {
+                            j.id == *id
+                                && (!running || j.state == JobState::Running)
+                                && known.iter().any(|(id, title)| *id == j.id && *title == j.title)
+                        })
+                    })
+                };
+                self.jobs_hidden.update(|hidden| hidden.retain(|id| still(id, true)));
+                self.jobs_open.update(|open| open.retain(|id| still(id, false)));
+                for (id, _) in &known {
+                    self.leave_soon(*id);
+                }
                 self.settle_mood();
             }
             ServerMsg::Snapshot(snapshot) => {
@@ -261,6 +315,13 @@ impl Store {
 
     fn on_job(self, id: u64, title: String, state: JobState, line: Option<String>) {
         let mut finished_ok = false;
+        // After a tab slept, the server says again where every job stands. One
+        // that left the page stays away, and of the others only a failure
+        // is worth showing late.
+        let known = self.jobs.with_untracked(|jobs| jobs.iter().any(|j| j.id == id));
+        if !known && (state == JobState::Done || self.jobs_gone.with_value(|gone| gone.contains(&id))) {
+            return;
+        }
         self.jobs.update(|jobs| {
             let index = jobs.iter().position(|j| j.id == id).unwrap_or_else(|| {
                 jobs.push(Job {
@@ -277,9 +338,23 @@ impl Store {
             job.lines.extend(line);
         });
         if finished_ok {
+            self.leave_soon(id);
+        }
+        if state == JobState::Failed {
+            self.jobs_hidden.update(|hidden| hidden.retain(|h| *h != id));
+        }
+        self.settle_mood();
+    }
+
+    /// Takes a job that went well off the page in a while, unless someone is
+    /// reading its output.
+    pub fn leave_soon(self, id: u64) {
+        let done = self
+            .jobs
+            .with_untracked(|jobs| jobs.iter().any(|j| j.id == id && j.state == JobState::Done));
+        if done {
             set_timeout(
                 move || {
-                    // Not while someone is reading its output.
                     if !self.jobs_open.with_untracked(|open| open.contains(&id)) {
                         self.dismiss_job(id);
                     }
@@ -287,12 +362,20 @@ impl Store {
                 JOB_LINGER,
             );
         }
-        self.settle_mood();
+    }
+
+    /// Puts a running job out of sight. It shows again if it fails.
+    pub fn hide_job(self, id: u64) {
+        self.jobs_hidden.update(|hidden| hidden.push(id));
+        // Nobody reads its output now, so it may leave when it is done.
+        self.jobs_open.update(|open| open.retain(|o| *o != id));
     }
 
     pub fn dismiss_job(self, id: u64) {
         self.jobs.update(|jobs| jobs.retain(|j| j.id != id));
+        self.jobs_gone.update_value(|gone| gone.push(id));
         self.jobs_open.update(|open| open.retain(|o| *o != id));
+        self.jobs_hidden.update(|hidden| hidden.retain(|h| *h != id));
     }
 
     // ---- Safe apply ------------------------------------------------------
@@ -346,7 +429,7 @@ impl Store {
 
     /// What the mascot should look like when nothing is passing.
     pub fn mood(self) -> Mood {
-        if !self.online.get_untracked() {
+        if self.away.get_untracked() {
             return Mood::Sleepy;
         }
         if self
@@ -359,8 +442,8 @@ impl Store {
             return Mood::Thinking;
         }
         self.snap.with_untracked(|snap| {
-            let any = |level| snap.alerts.iter().any(|a| a.level == level);
-            if snap.alerts.iter().any(|a| a.key == "internet") {
+            let any = |level| snap.open_alerts().any(|a| a.level == level);
+            if snap.has_alert("internet") {
                 Mood::Sad
             } else if any(Level::Critical) {
                 Mood::Alert
@@ -386,9 +469,24 @@ impl Store {
         if online {
             self.ever_online.set(true);
             self.retries.set_value(0);
+            self.set_away(false);
+        } else {
+            set_timeout(
+                move || {
+                    if !self.online.get_untracked() {
+                        self.set_away(true);
+                    }
+                },
+                AWAY_AFTER,
+            );
         }
+        self.settle_mood();
+    }
+
+    fn set_away(self, away: bool) {
+        self.away.set(away);
         if let Some(root) = document().document_element() {
-            let _ = root.class_list().toggle_with_force("offline", !online);
+            let _ = root.class_list().toggle_with_force("offline", away);
         }
         self.settle_mood();
     }
@@ -409,6 +507,7 @@ impl Store {
             },
         );
         if !opened {
+            self.set_online(false);
             self.retry_later();
         }
     }

@@ -21,12 +21,8 @@ pub fn Name() -> impl IntoView {
             </div>
             <div class="form">
                 <TextField label="Name" bind=bind!(ddns.hostname) placeholder="myhome.duckdns.org" />
-                <TextField
-                    label="Update address"
-                    bind=bind!(ddns.url)
-                    placeholder="https://www.duckdns.org/update?domains=myhome&token=…&ip={ip}"
-                />
             </div>
+            <TextField label="Update address" bind=bind!(ddns.url) placeholder="https://…/update?token=…&ip={ip}" />
             <p class="note">"Write {ip} where the address belongs. The update address holds your token: treat it like a password."</p>
         </Panel>
     }

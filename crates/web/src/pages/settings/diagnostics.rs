@@ -16,7 +16,7 @@ pub fn Diagnostics() -> impl IntoView {
     let run = move |probe: Probe| store.request(ClientMsg::Diagnose { probe, target: read(target) });
     view! {
         <Panel title="Diagnostics">
-            <p>"Check a connection from the router itself. The output appears at the bottom right."</p>
+            <p>"Check a connection from the router itself. The output appears at the bottom of the page."</p>
             <div class="form">
                 <label class="field">
                     <span class="field-label">"Name or address"</span>
