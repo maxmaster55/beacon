@@ -237,7 +237,7 @@ async fn attempt(shared: &Shared, budget: &Budget, login: ProviderLogin) -> Resu
                 )))
             })?
     };
-    budget::set_reading(shared, reading)
+    budget::set_reading(shared, reading, false)
         .map(drop)
         .map_err(|refusal| {
             Failure::Later(format!(

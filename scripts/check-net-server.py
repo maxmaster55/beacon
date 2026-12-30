@@ -67,7 +67,7 @@ def run(port, data):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 10
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 11
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -118,6 +118,8 @@ def run(port, data):
     status = budget(ws, lambda b: b["allowance"] == 150 * GB)
     check("one figure is nothing to compare with", status and status["compared"] is None, status)
     check("a figure left in the data folder is picked up", status and status["reading"] == reading, status)
+    said = [m["text"] for m in ws.pending if m["type"] == "event" and "figure is in use" in m["text"]]
+    check("only the figure given by hand is news", len(said) == 1 and "300.0 GB" in said[0], said)
 
     # ---- Beacon's own login to the provider ------------------------------------
     config = staged(ws)["draft"]
@@ -318,6 +320,10 @@ def after_restart(port, cookie, before, saved):
     ws.send({"type": "revisions"})
     check("earlier versions survive a restart", len(ws.of("revisions")["list"]) == 3)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and m["budget"], 8)
+    was = {a["key"]: a["since"] for a in before["alerts"]}
+    check("what was a problem before a restart is not a new one after it", was and all(
+        a["since"] == was[a["key"]] for a in snap["alerts"] if a["key"] in was) and was.keys() <= {a["key"] for a in snap["alerts"]},
+          snap and (was, snap["alerts"]))
     # What was counted since the last save, at most half a minute, is lost;
     # what was saved comes back.
     check("the period's use and the provider's figure survive a restart",
@@ -331,6 +337,8 @@ def after_restart(port, cookie, before, saved):
           snap and snap["budget"]["login"]["attempted_at"] == before["budget"]["login"]["attempted_at"] > 0,
           snap and snap["budget"]["login"])
     hello = ws.of("hello")
+    joined = [e["text"] for e in hello["events"] if "joined the network" in e["text"]] if hello else []
+    check("a device that joined before a restart does not join again", len(joined) == len(set(joined)), joined)
     check("the provider's password is in no event", hello and LOGIN["password"] not in json.dumps(hello["events"]))
     status, _, _ = request(port, "POST", "/api/logout", {}, cookie)
     check("logging out is acknowledged", status == 200, status)

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beacon_proto::net::{
-    BudgetAction, BudgetState, Config, Ddns, Fallback, FirewallStats, HistoryPoint, Internet,
+    is_private_mac, BudgetAction, BudgetState, Config, Ddns, Device, Fallback, FirewallStats, HistoryPoint, Internet,
     Link, PeerStatus, Role, Snapshot, Tool, TunnelState, TunnelStatus, Used, GUEST_BRIDGE,
     LAN_BRIDGE, VPN_IFACE,
 };
@@ -35,6 +35,8 @@ const LISTS_RETRY: Duration = Duration::from_secs(900);
 const DDNS_EVERY: Duration = Duration::from_secs(300);
 /// Devices that turn up this soon after the very first start are not news.
 const SETTLE_SECS: u64 = 120;
+/// How long a device must be here before it is said to have joined.
+pub const JOINED_SECS: u64 = 20;
 const BORN_KEY: &str = "born";
 const LISTED_KEY: &str = "lists_names";
 const LISTS_UPDATED_KEY: &str = "lists_updated";
@@ -186,7 +188,7 @@ pub struct Trouble {
     pub failing: Vec<&'static str>,
 }
 
-/// The problems that are true now, worst first.
+/// The problems that are true now.
 pub fn evaluate(
     snapshot: &Snapshot,
     config: &Config,
@@ -203,6 +205,7 @@ pub fn evaluate(
             level,
             text,
             since: 0,
+            dismissed: false,
         })
     };
     let active = render::active(config);
@@ -337,23 +340,53 @@ pub fn evaluate(
         }
     }
     for device in snapshot.devices.iter().filter(|device| device.is_new) {
-        add(
-            format!("new:{}", device.mac),
-            Level::Warn,
-            format!("A new device joined: {}.", device.name),
-        );
+        let key = format!("new:{}", device.mac);
+        if !nameless(device) {
+            add(key, Level::Warn, format!("A new device joined: {}.", device.name));
+        } else if device.online {
+            let text = format!("A device with a private address joined: {}.", device.name);
+            add(key, Level::Info, text);
+        }
     }
-    found.sort_by(|a, b| b.level.cmp(&a.level));
     found
 }
 
-/// Seconds a problem stays after it was last seen. The loss is counted over
-/// an hour and can hover around its limit for minutes.
-fn hold(alert: &Alert) -> u64 {
-    if alert.key == "loss" {
-        600
-    } else {
-        0
+/// Whether nothing tells this device from one that was here before: it
+/// invented its address, as phones do again and again, and gives no name.
+fn nameless(device: &Device) -> bool {
+    let address = device.addresses.first().unwrap_or(&device.mac);
+    is_private_mac(address) && device.hostname.is_empty() && !device.named
+}
+
+/// Seconds a problem stays after it was last seen. One that the page shows
+/// elsewhere too, such as the line being down, goes at once.
+fn hold(snapshot: &Snapshot) -> impl Fn(&Alert) -> u64 {
+    let unknown = !snapshot.internet.up && snapshot.tunnel.state == TunnelState::Down;
+    move |alert| match alert.key.as_str() {
+        // Counted over an hour, it can hover around its limit for minutes.
+        "loss" => 600,
+        // Still true, but not said again while the internet is down.
+        "tunnel" if unknown => u64::MAX,
+        "meter" => 120,
+        key if key.starts_with("failing:") => 120,
+        _ => 0,
+    }
+}
+
+/// Seconds a problem must last before it is one. A port that takes a new
+/// address, or one missed answer, is none.
+fn delay(alert: &Alert) -> u64 {
+    match alert.key.as_str() {
+        "internet" | "tunnel" => 10,
+        _ => 0,
+    }
+}
+
+/// How the end of a problem is said.
+fn resolved(alert: &Alert) -> String {
+    match alert.key.as_str() {
+        "internet" => "The internet connection is back.".into(),
+        _ => format!("Resolved: {}", alert.text),
     }
 }
 
@@ -382,7 +415,6 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut day = 0;
     let mut tick: u64 = 0;
     let mut last = Instant::now();
-    let mut was_up: Option<bool> = None;
     let mut connected: Vec<u32> = Vec::new();
     loop {
         let config = shared.stage.lock().unwrap().applied.clone();
@@ -425,10 +457,11 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         let settling = now.saturating_sub(born) < settle;
         // Taken before the registry: `stage::message` locks them the other way round.
         let ruled: BTreeSet<String> = stage::ruled(&shared);
-        let (update, tidied): (Update, Update) = {
+        let (update, tidied, joined): (Update, Update, Vec<String>) = {
             let mut registry = shared.registry.lock().unwrap();
             let update = registry.update(&seen.hosts, now, dt, settling);
-            (update, registry.tidy(now, &|key| ruled.contains(key)))
+            let tidied = registry.tidy(now, &|key| ruled.contains(key));
+            (update, tidied, registry.joined(now))
         };
         // The database is written with only `usage` held.
         let (line_today, line_period) = {
@@ -462,8 +495,12 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         if readdressed.any(|key| config.rule_for(key).is_some()) {
             stage::reapply(&shared).await;
         }
-        for name in &update.joined {
-            shared.emit(format!("{name} joined the network for the first time."));
+        for device in devices.iter().filter(|device| joined.contains(&device.mac)) {
+            shared.emit(if nameless(device) {
+                format!("{}, a device with a private address, joined the network.", device.name)
+            } else {
+                format!("{} joined the network for the first time.", device.name)
+            });
         }
 
         // The internet connection.
@@ -493,14 +530,6 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             period_down: line_period.down,
             period_up: line_period.up,
         };
-        if render::active(&config) && was_up.is_some_and(|was| was != internet.up) {
-            shared.emit(if internet.up {
-                "The internet connection is back."
-            } else {
-                "The internet connection went down."
-            });
-        }
-        was_up = Some(internet.up);
 
         // VPN devices, matched to their settings by key.
         let peers: Vec<PeerStatus> = config
@@ -660,20 +689,31 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             metered,
             &trouble,
         );
-        let (current, change) = shared.alerts.apply(found, now, hold);
+        let (current, change) = shared.alerts.apply(found, now, hold(&snapshot), delay);
         for alert in &change.raised {
             // A new device already made an event when it joined.
-            if !alert.key.starts_with("new:") {
+            let new = alert.key.starts_with("new:");
+            if !new {
                 shared.emit(alert.text.clone());
             }
-            shared.notify("Beacon alert", &alert.text, alert.level);
+            // Nor is a phone told of one that may well have been here before.
+            if !new || alert.level > Level::Info {
+                shared.notify("Beacon alert", &alert.text, alert.level);
+            }
         }
         for alert in change
             .resolved
             .iter()
             .filter(|a| !a.key.starts_with("new:"))
+            // It also ends when Beacon stops being the router.
+            .filter(|a| a.key != "internet" || snapshot.internet.up)
         {
-            shared.emit(format!("Resolved: {}", alert.text));
+            let text = resolved(alert);
+            // A phone hears of the end only of what was urgent.
+            if alert.level == Level::Critical {
+                shared.notify("Beacon", &text, Level::Info);
+            }
+            shared.emit(text);
         }
         snapshot.alerts = current;
 
@@ -984,10 +1024,9 @@ mod tests {
         });
         let found = evaluate(&snapshot, &config, &tools, false, false, true, &none);
         let keys: Vec<&str> = found.iter().map(|a| a.key.as_str()).collect();
-        // Worst first.
         assert_eq!(
             keys,
-            ["internet", "tool:hostapd", "root", "new:24:6f:28:3f:a2:c8"]
+            ["internet", "root", "tool:hostapd", "new:24:6f:28:3f:a2:c8"]
         );
 
         snapshot.internet.up = true;
@@ -996,6 +1035,95 @@ mod tests {
         assert!(found
             .iter()
             .any(|a| a.key == "loss" && a.text.contains("35%")));
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_told_from_a_known_one_is_only_mentioned() {
+        let device = |mac: &str, hostname: &str, named: bool| Device {
+            mac: mac.into(),
+            addresses: vec![mac.into()],
+            name: "somebody".into(),
+            hostname: hostname.into(),
+            named,
+            is_new: true,
+            online: true,
+            ..Device::default()
+        };
+        let level = |device: Device| {
+            let mut snapshot = Snapshot::default();
+            snapshot.devices.push(device);
+            let config = Config::default();
+            let found = evaluate(&snapshot, &config, &[], true, true, true, &Trouble::default());
+            found.iter().find(|a| a.key.starts_with("new:")).map(|a| a.level)
+        };
+        let (private, factory) = ("da:a1:19:00:00:01", "a8:23:fe:91:0c:5e");
+        assert_eq!(level(device(factory, "", false)), Some(Level::Warn));
+        assert_eq!(level(device(private, "pixel-7", false)), Some(Level::Warn));
+        assert_eq!(level(device(private, "", true)), Some(Level::Warn));
+        assert_eq!(level(device(private, "", false)), Some(Level::Info));
+        // It will not come back under this address, so there is no more to see.
+        let away = Device { online: false, ..device(private, "", false) };
+        assert_eq!(level(away), None);
+    }
+
+    /// What is announced over time, from when each problem is found:
+    /// `(seconds, internet up, tunnel state)`.
+    fn told(looks: &[(u64, bool, TunnelState)]) -> Vec<(u64, String)> {
+        let mut config = router();
+        config.tunnel.enabled = true;
+        let alerts = beacon_kit::alerts::Alerts::default();
+        let mut told = Vec::new();
+        for (now, up, tunnel) in looks {
+            let mut snapshot = Snapshot::default();
+            (snapshot.internet.up, snapshot.tunnel.state) = (*up, *tunnel);
+            let found = evaluate(&snapshot, &config, &[], true, true, true, &Trouble::default());
+            let (_, change) = alerts.apply(found, 1000 + now, hold(&snapshot), delay);
+            told.extend(change.raised.iter().map(|a| (*now, format!("+{}", a.key))));
+            told.extend(change.resolved.iter().map(|a| (*now, format!("-{}", a.key))));
+        }
+        told
+    }
+
+    #[test]
+    fn a_line_that_comes_and_goes_is_one_outage() {
+        let up = TunnelState::Up;
+        // A new address on the port, or one look without it, is nothing.
+        assert!(told(&[(0, true, up), (2, false, up), (10, false, up), (12, true, up)]).is_empty());
+        // Down for two minutes, back, and then down and up for an hour.
+        let mut looks = vec![(0, true, up)];
+        looks.extend((1..30).map(|i| (i * 2, false, up)));
+        looks.extend((30..1800).map(|i| (i * 2, i % 60 < 30, up)));
+        let once = [(12, "+internet".to_owned()), (120, "-internet".to_owned())];
+        assert_eq!(told(&looks), once);
+        // Then down for good: said once it has lasted.
+        looks.extend((1800..3000).map(|i| (i * 2, false, up)));
+        let news = told(&looks);
+        assert_eq!(news[..2], once);
+        assert_eq!(news[2..], [(3850, "+internet".to_owned())]);
+    }
+
+    #[test]
+    fn a_tunnel_is_not_said_to_be_back_while_the_internet_is_down() {
+        let down = TunnelState::Down;
+        let mut looks: Vec<_> = (0..10).map(|i| (i * 2, true, down)).collect();
+        looks.extend((10..300).map(|i| (i * 2, false, down)));
+        looks.extend((300..400).map(|i| (i * 2, true, down)));
+        looks.extend((400..500).map(|i| (i * 2, true, TunnelState::Up)));
+        let news: Vec<String> = told(&looks).into_iter().map(|(_, what)| what).collect();
+        assert_eq!(news, ["+tunnel", "+internet", "-internet", "-tunnel"]);
+    }
+
+    #[test]
+    fn the_end_of_an_outage_is_said_as_one() {
+        let alert = |key: &str| Alert {
+            key: key.into(),
+            level: Level::Critical,
+            text: "It is broken.".into(),
+            since: 0,
+            dismissed: false,
+        };
+        assert_eq!(resolved(&alert("internet")), "The internet connection is back.");
+        assert_eq!(resolved(&alert("apply")), "Resolved: It is broken.");
     }
 
     #[test]

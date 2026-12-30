@@ -28,6 +28,10 @@ struct Known {
     stored: Stored,
     vendor: String,
     online: bool,
+    /// Since when it is online without a break.
+    online_since: Option<u64>,
+    /// It was said to have joined, or that is no news.
+    announced: bool,
     medium: Medium,
     signal: Option<i32>,
     /// The kernel's counters for each address, turned into what each
@@ -41,8 +45,6 @@ struct Known {
 /// What one observation, or a tidy, changed.
 #[derive(Default)]
 pub struct Update {
-    /// Names of devices never seen before.
-    pub joined: Vec<String>,
     /// Records to write to the database.
     pub save: Vec<Stored>,
     /// Records folded into another or aged out, to delete from the database.
@@ -59,6 +61,8 @@ pub struct Registry {
     /// Which device each address belongs to, by its `mac`.
     owners: HashMap<String, String>,
     vendors: Vendors,
+    /// Seconds a device must be here before it is said to have joined.
+    stay: u64,
 }
 
 /// What says two sightings are the same device.
@@ -221,10 +225,15 @@ impl Known {
             up: self.up,
             first_seen: stored.first_seen,
             last_seen: stored.last_seen,
-            is_new: !stored.seen,
+            is_new: self.is_new(),
             addresses: stored.addresses.clone(),
             ..Device::default()
         }
+    }
+
+    /// Whether it joined and no one has looked at it yet.
+    fn is_new(&self) -> bool {
+        self.announced && !self.stored.seen
     }
 
     /// The address in use now, or last.
@@ -240,6 +249,8 @@ impl Known {
         Known {
             vendor,
             online: false,
+            online_since: None,
+            announced: true,
             medium: Medium::Unknown,
             signal: None,
             counters: HashMap::new(),
@@ -280,6 +291,8 @@ impl Known {
         mine.last_seen = mine.last_seen.max(theirs.last_seen);
         mine.seen |= theirs.seen;
         self.online |= other.online;
+        self.online_since = self.online_since.or(other.online_since);
+        self.announced |= other.announced;
         self.down += other.down;
         self.up += other.up;
         self.counters.extend(other.counters);
@@ -293,8 +306,11 @@ impl Known {
 }
 
 impl Registry {
-    pub fn new(stored: Vec<Stored>, vendors: Vendors) -> Registry {
+    /// `stay` is how many seconds a device must be here before it is said to
+    /// have joined.
+    pub fn new(stored: Vec<Stored>, vendors: Vendors, stay: u64) -> Registry {
         let mut registry = Registry {
+            stay,
             known: BTreeMap::new(),
             owners: HashMap::new(),
             vendors,
@@ -305,7 +321,12 @@ impl Registry {
                 stored.addresses.push(stored.mac.clone());
             }
             let vendor = registry.vendors.of(&stored.addresses[0]);
-            registry.insert(Known::fresh(stored, vendor));
+            // One that was here only for a moment was never said to have joined.
+            let stayed = stored.last_seen.saturating_sub(stored.first_seen) >= stay;
+            registry.insert(Known {
+                announced: stored.seen || stayed,
+                ..Known::fresh(stored, vendor)
+            });
         }
         registry
     }
@@ -367,6 +388,7 @@ impl Registry {
                     };
                     self.insert(Known {
                         saved_at: 0,
+                        announced: settling,
                         ..Known::fresh(stored, String::new())
                     });
                     (host.mac.clone(), true)
@@ -427,10 +449,10 @@ impl Registry {
                 known.up += used.up as f64 / dt;
             }
             update.used.push((key.clone(), used));
-            if fresh && !settling {
-                update.joined.push(known.device().name);
-            }
             *touched.entry(key).or_default() |= changed;
+        }
+        for known in self.known.values_mut() {
+            known.online_since = known.online.then(|| known.online_since.unwrap_or(now));
         }
         for (key, mut changed) in touched {
             let known = self.known.get_mut(&key).expect("touched devices are known");
@@ -518,6 +540,24 @@ impl Registry {
             update.forget.push(key);
         }
         update
+    }
+
+    /// Devices never seen before that have been here for long enough, each
+    /// told once. A phone that made a new address is known by its name, which
+    /// comes a moment after the address: a [`Registry::tidy`] before this
+    /// folds its new record away.
+    pub fn joined(&mut self, now: u64) -> Vec<String> {
+        let mut joined = Vec::new();
+        for (key, known) in &mut self.known {
+            let here = known.online_since.is_some_and(|since| now.saturating_sub(since) >= self.stay);
+            if here && !known.announced {
+                known.announced = true;
+                // Saved at the next look, so a restart knows that it stayed.
+                known.saved_at = 0;
+                joined.push(key.clone());
+            }
+        }
+        joined
     }
 
     fn remove(&mut self, key: &str) {
@@ -643,33 +683,77 @@ mod tests {
 
     #[test]
     fn first_start_is_quiet_then_new_devices_are_announced() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         let update = registry.update(&[host(TV, "lgwebostv", 0)], 100, 2.0, true);
-        assert!(update.joined.is_empty());
+        assert!(registry.joined(100).is_empty());
         assert_eq!(update.save.len(), 1);
         assert!(!list(&registry)[0].is_new);
 
-        let update = registry.update(
-            &[
-                host(TV, "lgwebostv", 0),
-                host("24:6f:28:3f:a2:c8", "espressif-3fa2", 0),
-            ],
-            200,
-            2.0,
-            false,
-        );
-        assert_eq!(update.joined, ["espressif-3fa2"]);
-        let devices = list(&registry);
-        let fresh = devices
-            .iter()
-            .find(|d| d.hostname == "espressif-3fa2")
-            .unwrap();
-        assert!(fresh.is_new && fresh.kind == "chip" && fresh.first_seen == 200);
+        let chip = "24:6f:28:3f:a2:c8";
+        let both = [host(TV, "lgwebostv", 0), host(chip, "espressif-3fa2", 0)];
+        let fresh = |registry: &Registry| {
+            let device = list(registry).into_iter().find(|d| d.mac == chip).unwrap();
+            assert!(device.kind == "chip" && device.first_seen == 200);
+            device.is_new
+        };
+        // It is listed at once, and news once it has stayed for a while.
+        registry.update(&both, 200, 2.0, false);
+        assert!(registry.joined(200).is_empty() && !fresh(&registry));
+        // A break starts the wait over.
+        registry.update(&both[..1], 210, 2.0, false);
+        registry.update(&both, 212, 2.0, false);
+        registry.update(&both, 231, 2.0, false);
+        assert!(registry.joined(231).is_empty() && !fresh(&registry));
+        registry.update(&both, 232, 2.0, false);
+        assert_eq!(registry.joined(232), [chip]);
+        assert!(fresh(&registry));
+        // Told once.
+        registry.update(&both, 234, 2.0, false);
+        assert!(registry.joined(234).is_empty() && fresh(&registry));
+    }
+
+    #[test]
+    fn a_restart_tells_a_short_visit_from_a_device_that_joined() {
+        let chip = "24:6f:28:3f:a2:c8";
+        let restarted = |looks: &[u64]| {
+            let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
+            registry.update(&[], 10, 2.0, true);
+            let mut saved = None;
+            for now in looks {
+                saved = registry.update(&[host(chip, "visitor", 0)], *now, 2.0, false).save.pop().or(saved);
+                registry.joined(*now);
+            }
+            let mut registry = Registry::new(saved.into_iter().collect(), Vendors::default(), 20);
+            let was_new = list(&registry)[0].is_new;
+            registry.update(&[host(chip, "visitor", 0)], 9000, 2.0, false);
+            (was_new, registry.joined(9000 + 20).len())
+        };
+        assert_eq!(restarted(&[1000, 1002]), (false, 1));
+        assert_eq!(restarted(&[1000, 1020, 1022]), (true, 0));
+    }
+
+    #[test]
+    fn a_phone_whose_name_comes_late_does_not_join_again() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
+        registry.update(&[host(PHONE_A, "pixel-7", 0)], 100, 2.0, true);
+        registry.update(&[], 200, 2.0, false);
+        for round in 0..5 {
+            let (mac, at) = (format!("da:a1:19:00:01:0{round}"), 1000 * (round + 1));
+            // Its lease, and with it its name, is there one look later.
+            for (now, name) in [(at, ""), (at + 2, "pixel-7"), (at + 60, "pixel-7")] {
+                registry.update(&[host(&mac, name, 0)], now, 2.0, false);
+                registry.tidy(now, &|_| false);
+                assert!(registry.joined(now).is_empty(), "round {round} at {now}");
+            }
+            registry.update(&[], at + 100, 2.0, false);
+            assert_eq!(keys(&registry), [PHONE_A]);
+            assert!(!list(&registry)[0].is_new);
+        }
     }
 
     #[test]
     fn totals_become_rates_and_what_each_used() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         let update = registry.update(&[host(TV, "tv", 1_000_000)], 100, 2.0, true);
         // What was counted before the first look is not news.
         assert_eq!(update.used, [(TV.to_owned(), Used::default())]);
@@ -693,7 +777,7 @@ mod tests {
 
     #[test]
     fn a_device_that_is_not_observed_is_away_and_keeps_its_name() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         registry.update(&[host(TV, "lgwebostv", 0)], 100, 2.0, true);
         registry
             .edit(TV, |stored| stored.name = "Living-room TV".into())
@@ -714,7 +798,7 @@ mod tests {
             mac: TV.into(),
             ..Stored::default()
         };
-        let mut registry = Registry::new(vec![stored], Vendors::default());
+        let mut registry = Registry::new(vec![stored], Vendors::default(), 20);
         // The counters have been running since long before this start.
         let update = registry.update(&[host(TV, "tv", 9_000_000_000)], 100, 2.0, false);
         assert_eq!(update.used[0].1, Used::default());
@@ -731,7 +815,7 @@ mod tests {
             ..Stored::default()
         };
         let vendors = Vendors::parse("00-1B-A9   (hex)\t\tBrother Industries\n");
-        let registry = Registry::new(vec![stored], vendors);
+        let registry = Registry::new(vec![stored], vendors, 20);
         let device = &list(&registry)[0];
         assert_eq!(device.name, "10.10.10.50");
         assert_eq!(device.kind, "printer");
@@ -740,7 +824,7 @@ mod tests {
 
     #[test]
     fn learned_hostnames_replace_fallbacks_but_never_manual_names() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         registry.update(&[host(TV, "", 0)], 100, 2.0, true);
         assert_eq!(list(&registry)[0].name, "192.168.1.42");
         registry.update(&[host(TV, "living-room-tv", 0)], 102, 2.0, true);
@@ -768,7 +852,7 @@ mod tests {
 
     #[test]
     fn a_new_address_with_the_same_client_id_is_the_same_device() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         let (first, second) = ("00:11:22:33:44:01", "00:11:22:33:44:02");
         registry.update(&[with_client_id(first, "", "ff:00:00:12:34")], 100, 2.0, true);
         let update = registry.update(&[with_client_id(second, "", "ff:00:00:12:34")], 200, 2.0, true);
@@ -784,7 +868,7 @@ mod tests {
 
     #[test]
     fn a_private_address_with_the_same_name_is_the_same_device() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         registry.update(&[host(PHONE_A, "Pixel-7", 0)], 100, 2.0, true);
         // Names are matched without regard to case.
         let update = registry.update(&[host(PHONE_B, "pixel-7", 0)], 200, 2.0, true);
@@ -797,7 +881,7 @@ mod tests {
 
     #[test]
     fn two_factory_addresses_with_one_name_stay_two_devices() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         registry.update(&[host("00:11:22:33:44:55", "android", 0)], 100, 2.0, true);
         let update = registry.update(&[host("00:11:22:33:44:66", "android", 0)], 200, 2.0, true);
         assert_eq!(keys(&registry).len(), 2);
@@ -806,7 +890,7 @@ mod tests {
 
     #[test]
     fn a_name_already_online_is_another_device() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         registry.update(&[host(PHONE_A, "iphone", 0), host(PHONE_B, "iphone", 0)], 100, 2.0, true);
         assert_eq!(keys(&registry).len(), 2);
         // And a tidy does not fold them while both are online.
@@ -817,7 +901,7 @@ mod tests {
 
     #[test]
     fn rules_and_holds_follow_the_device_to_its_new_address() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 20);
         registry.update(&[host(PHONE_A, "pixel-7", 0)], 100, 2.0, true);
         registry.update(&[host(PHONE_B, "pixel-7", 0)], 200, 2.0, true);
         let mut config = Config::default();
@@ -848,7 +932,7 @@ mod tests {
         };
         let older = stored(PHONE_A, 10, 50, "");
         let newer = stored(PHONE_B, 20, 90, "Sam's phone");
-        let mut registry = Registry::new(vec![older, newer], Vendors::default());
+        let mut registry = Registry::new(vec![older, newer], Vendors::default(), 20);
         let tidied = registry.tidy(100, &|_| false);
         // The one the person named stays; the newer address comes first.
         assert_eq!(tidied.forget, [PHONE_A]);
@@ -861,6 +945,7 @@ mod tests {
         let mut registry = Registry::new(
             vec![stored(PHONE_A, 10, 50, ""), stored(PHONE_B, 20, 90, "")],
             Vendors::default(),
+            20,
         );
         assert!(registry.tidy(100, &|_| true).forget.is_empty());
     }
@@ -884,7 +969,7 @@ mod tests {
             away(ruled, ""),
             away(factory, ""),
         ];
-        let mut registry = Registry::new(stored, Vendors::default());
+        let mut registry = Registry::new(stored, Vendors::default(), 20);
         // Not yet a week.
         assert!(registry.tidy(7 * day, &|key| key == ruled).forget.is_empty());
         let tidied = registry.tidy(8 * day, &|key| key == ruled);
@@ -896,15 +981,15 @@ mod tests {
 
     #[test]
     fn a_forgotten_device_does_not_join_again_from_its_lease() {
-        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        let mut registry = Registry::new(Vec::new(), Vendors::default(), 0);
         registry.update(&[host(TV, "tv", 0)], 100, 2.0, true);
         let mut away = host(TV, "tv", 0);
         away.online = false;
         registry.update(&[away.clone()], 200, 2.0, false);
         assert!(registry.forget(TV));
         let update = registry.update(&[away], 202, 2.0, false);
-        assert!(update.joined.is_empty() && registry.known.is_empty());
-        let update = registry.update(&[host(TV, "tv", 0)], 300, 2.0, false);
-        assert_eq!(update.joined, ["tv"]);
+        assert!(update.save.is_empty() && registry.known.is_empty());
+        registry.update(&[host(TV, "tv", 0)], 300, 2.0, false);
+        assert_eq!(registry.joined(300), [TV]);
     }
 }

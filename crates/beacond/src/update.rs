@@ -22,6 +22,9 @@ use serde_json::Value;
 
 use crate::{system, Shared};
 
+/// Where the last release that was said to be out is kept.
+const SAID_KEY: &str = "release_said";
+
 /// This repository's releases.
 const RELEASES: &str = "https://api.github.com/repos/maxmaster55/beacon/releases";
 /// How often an installed Beacon looks for a new release.
@@ -409,14 +412,15 @@ async fn look(shared: &Shared) {
     .unwrap_or_else(|_| (None, Err("The check was interrupted.".into())));
     match found {
         Ok(staged) => {
-            // Said once per version, not once a day.
-            let news = latest.is_some() && updates.known().latest != latest;
+            // Said once per version, not once a day or after each restart.
+            let news = latest.is_some() && shared.db.get(SAID_KEY) != latest;
             let text = match (&latest, &updates.cannot) {
                 (None, _) => format!("Beacon {} is the newest version.", current()),
                 (Some(version), None) => format!("Beacon {version} is out, and downloaded."),
                 (Some(version), Some(why)) => format!("Beacon {version} is out. {why}"),
             };
-            if news {
+            if let Some(version) = latest.as_ref().filter(|_| news) {
+                shared.db.set(SAID_KEY, version);
                 shared.emit(text.clone());
             }
             updates.staged.lock().unwrap().clone_from(&staged);

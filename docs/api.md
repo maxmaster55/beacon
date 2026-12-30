@@ -104,7 +104,7 @@ snake_case.
 
 On connect the server sends, in order:
 
-1. `hello` — `{"type":"hello","version":10,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
+1. `hello` — `{"type":"hello","version":11,"demo":false,"events":[...],"jobs":[...],"notify_url":"","tools":[...],"beacon":"0.1.0"}`.
    `version` is `net::VERSION`; it goes up whenever a message changes shape.
    A client should check it and say so when it does not match. `beacon` is
    the server's own version.
@@ -112,6 +112,17 @@ On connect the server sends, in order:
    seconds while connected.
 3. `staged` — the saved configuration, the draft and any apply waiting to be
    kept.
+
+Each alert in a snapshot: `key, level` (`info`/`warn`/`critical`), `text,
+since, dismissed`. A dismissed alert is still true, but was put away: a client
+hides it, and nothing is pushed about it until it gets worse, or goes away for
+an hour and happens again. One that was not dismissed and comes back within
+the hour is in the list again, but is an `event` and pushed only when it is
+worse than before, or once it has lasted for five minutes. What is known
+outlives a restart. That a problem ended is an `event`, and is pushed
+when it was `critical`. A device is new (`is_new`, and an alert `new:<mac>`)
+once it has been on the network for 20 seconds; the alert is `info`, and not
+pushed, for one that gives no name and invented its address.
 
 ### Server → client (`ServerMsg`)
 
@@ -159,6 +170,8 @@ On connect the server sends, in order:
 | `update_lists`   |                      | Fetch blocklists now                  |
 | `set_notify`     | `url`                | Notification webhook                  |
 | `test_notify`    |                      |                                       |
+| `dismiss_alerts` | `keys`               | Put alerts away. One about a new device marks it as seen |
+| `restore_alerts` | `keys`               | Show dismissed alerts again           |
 | `set_reading`    | `reading`            | Data-budget figure from the provider  |
 | `clear_reading`  |                      |                                       |
 | `release_budget` |                      | Lift budget holds until midnight      |

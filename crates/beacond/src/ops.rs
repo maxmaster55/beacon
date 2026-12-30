@@ -40,6 +40,24 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
             })
         }
         ClientMsg::SeenDevice { mac } => edit_device(shared, &mac, |stored| stored.seen = true),
+        ClientMsg::DismissAlerts { keys } => {
+            // A new device stops being new, for good; anything else is only
+            // put out of sight.
+            let (new, rest): (Vec<_>, Vec<_>) =
+                keys.into_iter().partition(|key| key.starts_with("new:"));
+            for mac in new.iter().filter_map(|key| key.strip_prefix("new:")) {
+                // One that was forgotten meanwhile has no alert left either.
+                let _ = edit_device(shared, mac, |stored| stored.seen = true);
+            }
+            shared.alerts.dismiss(&rest);
+            publish_dismissed(shared);
+            Ok(Vec::new())
+        }
+        ClientMsg::RestoreAlerts { keys } => {
+            shared.alerts.restore(&keys);
+            publish_dismissed(shared);
+            Ok(Vec::new())
+        }
         ClientMsg::ForgetDevice { mac } => {
             if !shared.registry.lock().unwrap().forget(&mac) {
                 return Err("Only a device that is away can be forgotten.".into());
@@ -137,7 +155,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
             .map_err(|_| "The test was interrupted.".to_owned())?;
             sent.map(|()| notice("Test notification sent."))
         }
-        ClientMsg::SetReading { reading } => budget::set_reading(shared, reading)
+        ClientMsg::SetReading { reading } => budget::set_reading(shared, reading, true)
             .map(notice)
             .map_err(|refusal| refusal.reason),
         ClientMsg::ReleaseBudget => {
@@ -182,6 +200,16 @@ fn publish_devices(shared: &Shared) {
                 .is_none_or(|mac| devices.iter().any(|d| d.mac == mac && d.is_new))
         });
         snapshot.devices = devices;
+    });
+}
+
+/// Marks the snapshot's problems as dismissed or not, without waiting for
+/// the next observation.
+fn publish_dismissed(shared: &Shared) {
+    shared.snapshot.send_modify(|snapshot| {
+        for alert in &mut snapshot.alerts {
+            alert.dismissed = shared.alerts.is_dismissed(&alert.key);
+        }
     });
 }
 
