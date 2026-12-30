@@ -48,6 +48,8 @@ use system::System;
 /// How many events a newly connected browser is shown.
 const EVENT_BACKLOG: usize = 40;
 pub const NOTIFY_KEY: &str = "notify_url";
+/// Where the problems that are current, and what was dismissed, are kept.
+const ALERTS_KEY: &str = "alerts";
 
 pub struct Shared {
     pub snapshot: watch_channel::Sender<Snapshot>,
@@ -319,8 +321,16 @@ async fn main() {
     let (snapshot, _) = watch_channel::channel(Snapshot::default());
     let (wire, _) = broadcast::channel(256);
     let reading = budget::load(&db);
-    let registry =
-        devices::Registry::new(db.devices(), devices::Vendors::load(&data.join("oui.txt")));
+    let alerts = {
+        let stored = db.get(ALERTS_KEY);
+        let db = db.clone();
+        Alerts::new(stored, move |known| {
+            db.set(ALERTS_KEY, known);
+        })
+    };
+    let stay = if system.is_demo() { 0 } else { watch::JOINED_SECS };
+    let vendors = devices::Vendors::load(&data.join("oui.txt"));
+    let registry = devices::Registry::new(db.devices(), vendors, stay);
     let shared = Arc::new(Shared {
         snapshot,
         jobs: {
@@ -338,7 +348,7 @@ async fn main() {
         db,
         auth,
         system,
-        alerts: Alerts::default(),
+        alerts,
         stage: Mutex::new(stage),
         applying: tokio::sync::Mutex::new(()),
         registry: Mutex::new(registry),

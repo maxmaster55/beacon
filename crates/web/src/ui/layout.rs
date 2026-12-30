@@ -21,11 +21,13 @@ pub fn Icon(#[prop(into)] name: Signal<&'static str>) -> impl IntoView {
     view! { <span class="icon" aria-hidden="true" inner_html=move || icon_svg(name.get())></span> }
 }
 
-/// A card with a heading and, on the right, an optional tag.
+/// A card with a heading and, on the right, an optional tag, whose `tag_kind`
+/// is that of a [`Tag`].
 #[component]
 pub fn Panel(
     #[prop(into)] title: TextProp,
     #[prop(optional, into)] tag: Option<TextProp>,
+    #[prop(optional, into)] tag_kind: Signal<&'static str>,
     #[prop(optional)] class: &'static str,
     children: Children,
 ) -> impl IntoView {
@@ -34,7 +36,7 @@ pub fn Panel(
         <section class=format!("panel enter {class}") aria-label=move || label.get().to_string()>
             <div class="panel-head">
                 <h2>{move || title.get()}</h2>
-                {tag.map(|tag| view! { <Tag text=tag /> })}
+                {tag.map(|tag| view! { <Tag text=tag kind=tag_kind /> })}
             </div>
             {children()}
         </section>

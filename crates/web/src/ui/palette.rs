@@ -51,6 +51,20 @@ pub fn Palette() -> impl IntoView {
         found.truncate(SHOWN);
         found
     });
+    // The chosen row stays in sight, also after the list changed under it.
+    Effect::new(move |_| {
+        items.track();
+        let index = selected.get();
+        request_animation_frame(move || {
+            let list = document().get_element_by_id("palette-list");
+            let row = list.as_ref().and_then(|list| list.children().item(index as u32));
+            if let (Some(list), Some(row)) = (list, row) {
+                let (frame, row) = (list.get_bounding_client_rect(), row.get_bounding_client_rect());
+                let by = (row.bottom() - frame.bottom()).max(0.0) + (row.top() - frame.top()).min(0.0);
+                list.set_scroll_top(list.scroll_top() + by.round() as i32);
+            }
+        });
+    });
     let close = move || {
         if let Some(dialog) = dialog.get_untracked() {
             dialog.close();

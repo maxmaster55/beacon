@@ -38,6 +38,7 @@ use crate::ui::jobs::JobsPanel;
 use crate::ui::palette::Palette;
 use crate::ui::sheet::SheetHost;
 use crate::ui::toast::ToastHost;
+use crate::ui::Icon;
 
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -62,14 +63,23 @@ fn App() -> impl IntoView {
         if previous.as_ref().is_some_and(|p| p.page != now.page) {
             window().scroll_to_with_x_and_y(0.0, 0.0);
         }
-        // Opening a new device's page counts as having seen it.
-        if now.page == "device" && store.device(&now.arg).is_some_and(|d| d.is_new) {
-            let _ = store.send(&ClientMsg::SeenDevice { mac: now.arg.clone() });
-        }
         if now.page == "overview" {
             store.refresh_history(true);
         }
         now
+    });
+
+    // Opening a new device's page counts as having seen it, also when the
+    // page was opened by a link and the device only arrives later.
+    let unseen = Memo::new(move |_| {
+        let now = route.get();
+        let new = |mac: &str| store.snap.with(|s| s.devices.iter().any(|d| d.mac == mac && d.is_new));
+        (now.page == "device" && new(&now.arg)).then_some(now.arg)
+    });
+    Effect::new(move |_| {
+        if let Some(mac) = unseen.get() {
+            let _ = store.send(&ClientMsg::SeenDevice { mac });
+        }
     });
 
     session::boot(store);
@@ -81,6 +91,13 @@ fn App() -> impl IntoView {
         <div class="shell" id="shell" class:entered=move || store.entered.get() hidden=move || store.phase.get() != Phase::App>
             <Rail />
             <main id="main">
+                // The overview says so in its headline.
+                <Show when=move || store.ever_online.get() && store.away.get() && page.get() != "overview">
+                    <div class="notice" id="offline" role="status">
+                        <Icon name="triangle-alert" />
+                        <span>"Can't reach the router, so these figures are old. Trying again."</span>
+                    </div>
+                </Show>
                 {move || match page.get() {
                     "devices" => view! { <Devices /> }.into_any(),
                     "device" => view! { <DevicePage mac=arg /> }.into_any(),
@@ -89,9 +106,11 @@ fn App() -> impl IntoView {
                     "activity" => view! { <Activity /> }.into_any(),
                     _ => view! { <Overview /> }.into_any(),
                 }}
-                <ApplyBar />
-                <JobsPanel />
-                <ToastHost toast=store.toast />
+                <div class="dock">
+                    <ToastHost toast=store.toast />
+                    <JobsPanel />
+                    <ApplyBar />
+                </div>
             </main>
         </div>
         <SheetHost sheet=store.sheet />

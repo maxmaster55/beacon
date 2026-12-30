@@ -161,6 +161,10 @@ pub struct Alert {
     pub text: String,
     /// Seconds since the Unix epoch.
     pub since: u64,
+    /// Someone put it out of sight. It is sent all the same, so the page can
+    /// offer it back; it returns by itself when it gets worse.
+    #[serde(default)]
+    pub dismissed: bool,
 }
 
 /// Something that happened, shown in the activity list.

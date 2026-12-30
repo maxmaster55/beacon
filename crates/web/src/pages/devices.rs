@@ -274,7 +274,7 @@ fn DeviceRow(mac: String, #[prop(into)] sort: Signal<String>) -> impl IntoView {
     };
     let toggle_mac = mac.clone();
     view! {
-        <div class="item" data-device=mac.clone()>
+        <div class="item wide" data-device=mac.clone()>
             <Blob
                 index=shape_of(&mac)
                 lively=Signal::derive(move || online() && !is_blocked.get())
@@ -284,6 +284,7 @@ fn DeviceRow(mac: String, #[prop(into)] sort: Signal<String>) -> impl IntoView {
                 <b>{move || device.with(|d| d.name.clone())}</b>
                 <span class="sub">{sub}</span>
             </a>
+            <span class="more-facts">
             <Show when=move || device.with(|d| d.is_new)>
                 <Tag text="New" kind="new" />
             </Show>
@@ -306,6 +307,7 @@ fn DeviceRow(mac: String, #[prop(into)] sort: Signal<String>) -> impl IntoView {
                         _ => String::new(),
                     })
                 }}
+            </span>
             </span>
             <Switch
                 label=move || format!("Internet access for {}", device.with(|d| d.name.clone()))

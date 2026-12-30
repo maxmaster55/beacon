@@ -102,8 +102,8 @@ opened before that check existed (before protocol version 2) cannot, and
 need one reload by hand after the update.
 
 The first visit sets a password. From another machine it also asks for the
-six-digit setup code `beacond` prints at start. There are four themes,
-Night being the dark one; until you pick, the page follows your system's
+six-digit setup code `beacond` prints at start. There are six themes,
+OP Night and Night being the dark ones; until you pick, the page follows your system's
 light or dark setting.
 
 - **Overview.** Whether the internet is up, how fast it is going, latency,
@@ -113,6 +113,9 @@ light or dark setting.
   each used today and this billing period. Per device: block it, reserve
   its address, give it a bedtime, limit its speed, wake it. A device you
   have not seen before raises an alert.
+- **Alerts.** What needs you, at the top of the Overview and, if you give an
+  address, pushed through ntfy or a webhook. One you dismiss stays away until
+  it gets worse or happens again later; Settings can show it again.
 - **Firewall.** Port forwards, your own rules between zones (home,
   internet, guest, VPN, the router), and the built-in rules in words.
 - **Settings.** Internet (automatic, fixed address or PPPoE; MTU, IPv6),

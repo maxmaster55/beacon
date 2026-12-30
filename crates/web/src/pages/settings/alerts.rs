@@ -41,5 +41,45 @@ pub fn Alerts() -> impl IntoView {
                 </button>
             </div>
         </Panel>
+        <Dismissed />
+    }
+}
+
+/// Problems that are still there and were dismissed, to get them back.
+#[component]
+fn Dismissed() -> impl IntoView {
+    let store = store();
+    let list = Memo::new(move |_| {
+        store.snap.with(|s| {
+            let dismissed = s.alerts.iter().filter(|a| a.dismissed);
+            dismissed.map(|a| (a.key.clone(), a.text.clone())).collect::<Vec<_>>()
+        })
+    });
+    view! {
+        <Show when=move || !list.with(Vec::is_empty)>
+            <Panel title="Dismissed">
+                <p class="note">
+                    "Still true, but out of sight. Each comes back by itself if it gets worse, or if it goes away and happens again later."
+                </p>
+                <div class="list" id="dismissed">
+                    <For each=move || list.get() key=|item| item.clone() let:item>
+                        <div class="item">
+                            <span class="grow">{item.1.clone()}</span>
+                            <button
+                                class="more"
+                                type="button"
+                                data-act="restore-alert"
+                                on:click={
+                                    let key = item.0.clone();
+                                    move |_| store.request(ClientMsg::RestoreAlerts { keys: vec![key.clone()] })
+                                }
+                            >
+                                "Show again"
+                            </button>
+                        </div>
+                    </For>
+                </div>
+            </Panel>
+        </Show>
     }
 }

@@ -3,14 +3,14 @@
 
 use leptos::prelude::*;
 
-/// Class name, label, and the swatch's shape.
+/// Class name, label, the swatch's colour, and its shape.
 pub const THEMES: [(&str, &str, &str, &str); 6] = [
-    ("th-op", "OP", "#2952E8", "18px"),
-    ("th-op-night", "OP Night", "#1A1A18", "10px"),
+    ("th-op", "OP", "#2952E8", "10px"),
+    ("th-op-night", "OP Night", "#1A1A18;box-shadow:inset 0 0 0 2px #8DA9FF", "10px"),
     ("th-grape", "Grape", "#6a3fc4", "30%"),
     ("th-lagoon", "Lagoon", "#006879", "50%"),
     ("th-tangerine", "Tangerine", "#d2691e", "50% 50% 4px 50%"),
-    ("th-night", "Night (dark)", "#3b4a50", "4px 50% 50% 50%"),
+    ("th-night", "Night", "#3b4a50", "4px 50% 50% 50%"),
 ];
 const KEY: &str = "beacon-theme";
 const LIGHT: &str = "th-op";

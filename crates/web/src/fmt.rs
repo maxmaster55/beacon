@@ -13,6 +13,12 @@ pub fn fraction(used: u64, total: u64) -> f64 {
 pub const MB: f64 = 1_048_576.0;
 pub const GB: f64 = 1_073_741_824.0;
 
+/// The transform that shows `share` (0 to 1) of a bar. The bar slides in from the left, so its
+/// round end keeps its shape, which scaling it would squash.
+pub fn filled(share: f64) -> String {
+    format!("translateX({:.2}%)", (share.clamp(0.0, 1.0) - 1.0) * 100.0)
+}
+
 /// Gigabytes without the unit, for "83.2 of 140 GB": a decimal below 100.
 pub fn gb(amount: u64) -> String {
     let gb = amount as f64 / GB;
@@ -94,6 +100,33 @@ pub fn day(unix_seconds: u64) -> String {
     let date = date(unix_seconds);
     let month = MONTHS[(date.get_month() as usize).min(11)];
     format!("{} {month}", date.get_date())
+}
+
+/// A Unix time as a heading for its day: "Today", "Yesterday", or
+/// "Wednesday 30 December".
+pub fn long_day(unix_seconds: u64) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+        "November", "December",
+    ];
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    let that = day(unix_seconds);
+    if that == day(now) {
+        return "Today".into();
+    }
+    if that == day(now.saturating_sub(86_400)) {
+        return "Yesterday".into();
+    }
+    let date = date(unix_seconds);
+    format!(
+        "{} {} {}",
+        DAYS[(date.get_day() as usize).min(6)],
+        date.get_date(),
+        MONTHS[(date.get_month() as usize).min(11)]
+    )
 }
 
 /// A Unix time as a local day and time: "14 Nov 21:04".

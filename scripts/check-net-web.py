@@ -202,7 +202,7 @@ PROBE = r"""
 
       // The data budget's bar follows the figure with a spring, and only a spring.
       const fill = () => $("#budget-widget-bar");
-      const scale = () => parseFloat(/scaleX\(([\d.]+)\)/.exec(fill().style.transform)[1]);
+      const scale = () => 1 + parseFloat(/translateX\((-?[\d.]+)%\)/.exec(fill().style.transform)[1]) / 100;
       snapshot.budget.used = Math.round(snapshot.budget.allowance * 0.2);
       inject();
       await wait(1200);
@@ -216,7 +216,7 @@ PROBE = r"""
       await rep("the data budget bar has no CSS transition of its own", getComputedStyle(fill()).transitionDuration === "0s", getComputedStyle(fill()).transitionDuration);
 
       // Widgets: a moved widget slides to its new place and stays visible.
-      $$("button").find(button => /^Widgets \(/.test(button.textContent.trim())).click();
+      $("#customize").click();
       await wait(900);
       const slots = () => $$("#widgets-grid > [data-widget]");
       const order = () => slots().map(el => el.dataset.widget).join(" ");
@@ -307,6 +307,11 @@ PROBE = r"""
     // A new device joins a little after start, and the page says so.
     const joined = await until(() => $$("#alerts .alert").find((a) => /espressif-3fa2/.test(a.textContent)), 40000);
     await rep("a new device raises an alert with actions", joined && /Block/.test(joined.textContent) && /Look at it/.test(joined.textContent), $("#alerts").textContent);
+    await rep("alerts sit in the page and cover nothing", getComputedStyle($("#alerts")).position === "static" && $("#alerts").getBoundingClientRect().bottom <= $(".hero").getBoundingClientRect().top, getComputedStyle($("#alerts")).position);
+    joined && joined.querySelector('[data-act="dismiss"]').click();
+    await rep("an alert can be dismissed", await until(() => $("#alerts").hidden), $("#alerts").textContent);
+    await wait(5000);
+    await rep("and it stays away", $("#alerts").hidden, $("#alerts").textContent);
     await rep("and an event with the mascot's face", await until(() => /joined the network/.test($("#events-recent").textContent) && $$("#events-recent canvas[data-painted]").length > 0), $("#events-recent").textContent.slice(0, 160));
 
     // Devices: filter, search, block.

@@ -69,12 +69,22 @@ pub fn ApplyBar() -> impl IntoView {
         mascot::flash(Mood::Proud, 2.4, Mood::Idle);
     };
 
+    // What a screen reader says: not every second of the minute.
+    let aloud = Memo::new(move |_| match now.get() {
+        None => String::new(),
+        Some(Showing::Waiting(1)) => "1 change is not applied yet.".to_owned(),
+        Some(Showing::Waiting(n)) => format!("{n} changes are not applied yet."),
+        Some(Showing::Confirm(31..)) => "Applied. Press Keep within a minute, or the earlier settings come back.".to_owned(),
+        Some(Showing::Confirm(11..)) => "30 seconds left to press Keep.".to_owned(),
+        Some(Showing::Confirm(_)) => "10 seconds left to press Keep.".to_owned(),
+    });
+
     view! {
+        <p class="sr" role="alert">{move || aloud.get()}</p>
         <div class="apply-anchor">
             <div
                 class="apply"
                 id="apply"
-                role=move || if left.get().is_some() { "alert" } else { "status" }
                 hidden=move || hidden.get()
                 style:opacity=move || format!("{:.3}", v.get().clamp(0.0, 1.0))
                 style:transform=move || {

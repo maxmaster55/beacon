@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use beacon_proto::net::{
-    Band, Config, Disguise, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TunnelKind, TUNNEL_IFACE, VPN_IFACE,
+    Band, Config, Disguise, Link, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TunnelKind, TUNNEL_IFACE, VPN_IFACE,
 };
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -236,26 +236,78 @@ struct Service {
     wanted: Vec<String>,
     /// The settings file's text, to tell whether a restart is needed.
     settings: String,
+    pace: Pace,
+}
+
+/// When something of ours was started, and how it has kept running.
+#[derive(Default)]
+struct Pace {
     started: Option<Instant>,
     /// How many times in a row it stopped soon after it was started.
     quick_stops: usize,
+    /// How many times it stopped by itself since it last ran for [`WELL`].
+    stops: usize,
     /// Not to be started again before this.
     not_before: Option<Instant>,
 }
 
 /// A program that stops sooner than this did not really start.
 const SOON: Duration = Duration::from_secs(30);
+/// One that runs for this long does so well.
+const WELL: Duration = Duration::from_secs(600);
 /// Seconds to wait before starting a program again that keeps stopping.
 const WAITS: [u64; 5] = [0, 5, 15, 60, 300];
-/// Quick stops in a row that make it a problem to show.
+/// Stops without running well that make it a problem to show.
 const FAILING_AFTER: usize = 3;
+
+impl Pace {
+    fn lived(&self, now: Instant) -> Duration {
+        self.started.map_or(SOON, |at| now.saturating_duration_since(at))
+    }
+
+    /// Takes note that it was started.
+    fn starts(&mut self, now: Instant) {
+        (self.started, self.not_before) = (Some(now), None);
+    }
+
+    /// Takes note that it is still running.
+    fn runs(&mut self, now: Instant) {
+        let lived = self.lived(now);
+        if lived >= SOON {
+            self.quick_stops = 0;
+        }
+        if lived >= WELL {
+            self.stops = 0;
+        }
+    }
+
+    /// Takes note that it stopped by itself.
+    fn stopped(&mut self, now: Instant) {
+        self.runs(now);
+        self.stops += 1;
+        if self.lived(now) < SOON {
+            self.quick_stops += 1;
+        }
+        let wait = WAITS[self.quick_stops.min(WAITS.len() - 1)];
+        self.not_before = Some(now + Duration::from_secs(wait));
+    }
+
+    fn must_wait(&self, now: Instant) -> bool {
+        self.not_before.is_some_and(|at| at > now)
+    }
+
+    /// Whether it keeps stopping: an alert, not news every time.
+    fn failing(&self) -> bool {
+        self.stops >= FAILING_AFTER
+    }
+}
 
 impl Service {
     /// Asks it to stop, and makes it after a few seconds. pppd in particular
     /// has to say goodbye: a provider that still sees the old session can
     /// refuse a new one for minutes.
     async fn stop(&mut self) {
-        self.not_before = None;
+        self.pace.not_before = None;
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -279,31 +331,20 @@ impl Service {
         }
     }
 
-    /// Takes note that it stopped by itself after running for `lived`.
-    fn stopped(&mut self, lived: Duration, now: Instant) {
-        self.child = None;
-        self.quick_stops = if lived < SOON { self.quick_stops + 1 } else { 0 };
-        let wait = WAITS[self.quick_stops.min(WAITS.len() - 1)];
-        self.not_before = Some(now + Duration::from_secs(wait));
-    }
-
     /// Starts it if it should run and does not. True when it was started.
     fn ensure(&mut self) -> Result<bool, String> {
         if self.wanted.is_empty() {
             return Ok(false);
         }
         let now = Instant::now();
-        let lived = self.started.map_or(SOON, |at| now - at);
         if self.running() {
-            if lived >= SOON {
-                self.quick_stops = 0;
-            }
+            self.pace.runs(now);
             return Ok(false);
         }
-        if self.child.is_some() {
-            self.stopped(lived, now);
+        if self.child.take().is_some() {
+            self.pace.stopped(now);
         }
-        if self.not_before.is_some_and(|at| at > now) {
+        if self.pace.must_wait(now) {
             return Ok(false);
         }
         let program = find(&self.wanted[0]).ok_or_else(|| {
@@ -319,8 +360,7 @@ impl Service {
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.wanted[0]))?;
         self.child = Some(child);
-        self.started = Some(now);
-        self.not_before = None;
+        self.pace.starts(now);
         Ok(true)
     }
 
@@ -330,7 +370,7 @@ impl Service {
             self.stop().await;
             self.wanted = wanted;
             self.settings = settings;
-            self.quick_stops = 0;
+            self.pace = Pace::default();
         }
         self.ensure()
     }
@@ -347,6 +387,7 @@ struct Children {
     disguise: Option<disguise::Running>,
     /// What it should run with; `None` when it should not.
     disguise_wanted: Option<Disguise>,
+    disguise_pace: Pace,
     /// Traffic for the remote server goes out the normal way for now.
     bypassed: bool,
     /// The number of the tunnel's port when it was last given its route.
@@ -366,13 +407,21 @@ impl Children {
         let Some(wanted) = &self.disguise_wanted else {
             return Ok(false);
         };
+        let now = Instant::now();
         if let Some(running) = self.disguise.as_ref().filter(|d| d.alive()) {
             running.set(wanted);
+            self.disguise_pace.runs(now);
             return Ok(false);
         }
         // The old one has the queue until it is gone.
-        self.disguise = None;
+        if self.disguise.take().is_some() {
+            self.disguise_pace.stopped(now);
+        }
+        if self.disguise_pace.must_wait(now) {
+            return Ok(false);
+        }
         self.disguise = Some(disguise::Running::start(wanted)?);
+        self.disguise_pace.starts(now);
         Ok(true)
     }
 }
@@ -447,6 +496,8 @@ pub struct Real {
     run: PathBuf,
     root: bool,
     children: Mutex<Children>,
+    /// The ports as they were last listed.
+    links: std::sync::Mutex<Vec<Link>>,
 }
 
 pub fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
@@ -463,6 +514,7 @@ impl Real {
             run,
             root: is_root(),
             children: Mutex::default(),
+            links: Default::default(),
         }
     }
 
@@ -472,9 +524,15 @@ impl Real {
 
     async fn observe(&self, config: &Config) -> Observed {
         let mut seen = Observed::default();
-        if let Ok(json) = output("ip", &["-j", "addr"]).await {
-            seen.links = observe::parse_links(&json);
-        }
+        let listed = output("ip", &["-j", "addr"]).await;
+        seen.links = {
+            let mut last = self.links.lock().unwrap();
+            // One failed look does not mean that every cable was pulled.
+            if let Ok(json) = listed {
+                *last = observe::parse_links(&json);
+            }
+            last.clone()
+        };
         for link in &mut seen.links {
             let sys = Path::new("/sys/class/net").join(&link.name);
             link.wireless = sys.join("wireless").exists() || sys.join("phy80211").exists();
@@ -734,7 +792,7 @@ impl Real {
             for service in [dnsmasq, hostapd, pppd, sing_box] {
                 service.stop().await;
                 service.wanted.clear();
-                service.quick_stops = 0;
+                service.pace = Pace::default();
             }
             children.tc.clear();
             children.shaped.clear();
@@ -918,7 +976,11 @@ impl Real {
                 let _ = tunnel::steer(false, false).await;
             }
         }
-        children.disguise_wanted = config.disguise.enabled.then(|| config.disguise.clone());
+        let disguise = config.disguise.enabled.then(|| config.disguise.clone());
+        if children.disguise_wanted != disguise {
+            children.disguise_wanted = disguise;
+            children.disguise_pace = Pace::default();
+        }
         if children.disguise_wanted.is_none() {
             children.disguise = None;
         } else {
@@ -1145,7 +1207,7 @@ impl Real {
         let mut children = self.children.lock().await;
         let mut restarted = Vec::new();
         // One that cannot start is seen on its page, which then has no count.
-        if matches!(children.disguise(), Ok(true)) {
+        if matches!(children.disguise(), Ok(true)) && !children.disguise_pace.failing() {
             restarted.push("The filter bypass");
         }
         let Children {
@@ -1161,8 +1223,7 @@ impl Real {
             ("pppd", pppd),
             ("sing-box", sing_box),
         ] {
-            // One that keeps stopping is an alert, not news every time.
-            if matches!(service.ensure(), Ok(true)) && service.quick_stops < FAILING_AFTER {
+            if matches!(service.ensure(), Ok(true)) && !service.pace.failing() {
                 restarted.push(name);
             }
         }
@@ -1172,13 +1233,14 @@ impl Real {
     async fn failing(&self) -> Vec<&'static str> {
         let children = self.children.lock().await;
         [
-            ("dnsmasq", &children.dnsmasq),
-            ("hostapd", &children.hostapd),
-            ("pppd", &children.pppd),
-            ("sing-box", &children.sing_box),
+            ("dnsmasq", &children.dnsmasq.pace),
+            ("hostapd", &children.hostapd.pace),
+            ("pppd", &children.pppd.pace),
+            ("sing-box", &children.sing_box.pace),
+            ("The filter bypass", &children.disguise_pace),
         ]
         .into_iter()
-        .filter(|(_, service)| service.quick_stops >= FAILING_AFTER)
+        .filter(|(_, pace)| pace.failing())
         .map(|(name, _)| name)
         .collect()
     }
@@ -1188,18 +1250,44 @@ impl Real {
 mod tests {
     use super::*;
 
+    /// One run after another, each `lived` seconds long. Returns the seconds
+    /// waited after each, and whether it then counted as failing.
+    fn runs(pace: &mut Pace, now: &mut Instant, lived: &[u64]) -> Vec<(u64, bool)> {
+        let mut seen = Vec::new();
+        for lived in lived {
+            pace.starts(*now);
+            *now += Duration::from_secs(*lived);
+            pace.stopped(*now);
+            let wait = pace.not_before.unwrap() - *now;
+            seen.push((wait.as_secs(), pace.failing()));
+            *now += wait;
+        }
+        seen
+    }
+
     #[test]
     fn a_program_that_keeps_stopping_is_started_less_and_less_often() {
-        let mut service = Service::default();
-        let now = Instant::now();
-        let mut wait = |lived: u64| {
-            service.stopped(Duration::from_secs(lived), now);
-            (service.not_before.unwrap() - now).as_secs()
-        };
-        assert_eq!([wait(1), wait(1), wait(1), wait(1), wait(1)], [5, 15, 60, 300, 300]);
+        let (mut pace, mut now) = (Pace::default(), Instant::now());
+        assert_eq!(
+            runs(&mut pace, &mut now, &[1, 1, 1, 1, 1]),
+            [(5, false), (15, false), (60, true), (300, true), (300, true)]
+        );
         // One that ran for a while is started again at once.
-        assert_eq!(wait(3600), 0);
-        assert_eq!(service.quick_stops, 0);
+        assert_eq!(runs(&mut pace, &mut now, &[3600]), [(0, false)]);
+    }
+
+    #[test]
+    fn a_program_that_never_runs_for_long_is_a_problem() {
+        // Each run is long enough to be started again at once.
+        let (mut pace, mut now) = (Pace::default(), Instant::now());
+        let seen = runs(&mut pace, &mut now, &[31, 31, 45, 200, 599]);
+        assert_eq!(seen, [(0, false), (0, false), (0, true), (0, true), (0, true)]);
+        // Running well ends that, also before it stops again.
+        pace.starts(now);
+        pace.runs(now + WELL);
+        assert!(!pace.failing());
+        // One stop now and then is only news.
+        assert_eq!(runs(&mut pace, &mut now, &[700, 700, 700, 700]), [(0, false); 4]);
     }
 
     #[test]

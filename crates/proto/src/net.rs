@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -1073,11 +1073,23 @@ pub struct Snapshot {
     /// does not run.
     #[serde(default)]
     pub disguised: Option<u64>,
-    /// Problems that are true right now, worst first.
+    /// Problems that are true right now, worst first, dismissed ones too.
     pub alerts: Vec<Alert>,
     /// `None` while the data budget is off.
     #[serde(default)]
     pub budget: Option<BudgetStatus>,
+}
+
+impl Snapshot {
+    /// The problems nobody has dismissed, worst first.
+    pub fn open_alerts(&self) -> impl Iterator<Item = &Alert> {
+        self.alerts.iter().filter(|alert| !alert.dismissed)
+    }
+
+    /// Whether this problem is current, dismissed or not.
+    pub fn has_alert(&self, key: &str) -> bool {
+        self.alerts.iter().any(|alert| alert.key == key)
+    }
 }
 
 /// Where the draft stands against what is running.
@@ -1254,6 +1266,15 @@ pub enum ClientMsg {
     /// The person has seen this new device.
     SeenDevice {
         mac: String,
+    },
+    /// Put these problems, by key, out of sight. For a new device it is the
+    /// same as having seen it.
+    DismissAlerts {
+        keys: Vec<String>,
+    },
+    /// Show dismissed problems again.
+    RestoreAlerts {
+        keys: Vec<String>,
     },
     /// Forget a device that is away.
     ForgetDevice {

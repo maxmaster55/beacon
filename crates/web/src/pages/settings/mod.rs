@@ -90,11 +90,33 @@ pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
             "home".to_owned()
         }
     });
+    // A phone has no room for the whole list, so there it folds behind the
+    // section that is open.
+    let open = RwSignal::new(false);
+    let here = |id: &str| *SECTIONS.iter().find(|(s, ..)| *s == id).unwrap_or(&SECTIONS[0]);
     view! {
         <div class="page" data-page="settings">
             <h1 class="enter">"Settings"</h1>
             <div class="row top">
-                <nav class="subnav enter" style="--i:1" id="subnav" aria-label="Settings sections">
+                <nav
+                    class="subnav enter"
+                    class:open=move || open.get()
+                    style="--i:1"
+                    id="subnav"
+                    aria-label="Settings sections"
+                >
+                    <button
+                        class="sub-now"
+                        type="button"
+                        aria-expanded=move || open.get().to_string()
+                        aria-controls="sub-groups"
+                        on:click=move |_| open.update(|open| *open = !*open)
+                    >
+                        <Icon name=Signal::derive(move || here(&current.get()).2) />
+                        <span class="grow">{move || here(&current.get()).1}</span>
+                        <span class="fold"><Icon name="chevron-down" /></span>
+                    </button>
+                    <div class="sub-groups" id="sub-groups">
                     {GROUPS
                         .iter()
                         .map(|&(group, items)| {
@@ -108,6 +130,7 @@ pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
                                                 <a
                                                     class="sub-link"
                                                     href=format!("#settings/{id}")
+                                                    on:click=move |_| open.set(false)
                                                     aria-current=move || (current.get() == id).then_some("page")
                                                 >
                                                     <Icon name=icon />
@@ -120,6 +143,7 @@ pub fn Settings(#[prop(into)] section: Signal<String>) -> impl IntoView {
                             }
                         })
                         .collect_view()}
+                    </div>
                 </nav>
                 <div class="stack" id="settings-body">
                     {move || match current.get().as_str() {

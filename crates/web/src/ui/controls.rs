@@ -207,9 +207,19 @@ pub fn Filters(
 ) -> impl IntoView {
     view! {
         <div class="filters" role="group" aria-label=label id=(!id.is_empty()).then_some(id)>
-            <For each=move || options.get() key=|(value, text)| (value.clone(), text.clone()) let:option>
+            // Kept while only its words change, such as a count: a button made
+            // anew would lose the keyboard's focus.
+            <For each=move || options.get() key=|(value, _)| value.clone() let:option>
                 {
-                    let (value, text) = option;
+                    let (value, _) = option;
+                    let text = {
+                        let value = value.clone();
+                        move || {
+                            options.with(|options| {
+                                options.iter().find(|(v, _)| *v == value).map(|(_, text)| text.clone()).unwrap_or_default()
+                            })
+                        }
+                    };
                     let pressed = {
                         let value = value.clone();
                         move || (current.get() == value).to_string()
@@ -264,7 +274,11 @@ pub fn TextField(
 
 /// A labelled box for a whole-number setting.
 #[component]
-pub fn NumberField<N>(label: &'static str, bind: Bind<N>) -> impl IntoView
+pub fn NumberField<N>(
+    label: &'static str,
+    bind: Bind<N>,
+    #[prop(optional, into)] hint: Option<TextProp>,
+) -> impl IntoView
 where
     N: Copy + PartialEq + ToString + TryFrom<u64> + Send + Sync + 'static,
 {
@@ -290,6 +304,7 @@ where
                     }
                 }
             />
+            {hint.map(|hint| view! { <small>{move || hint.get()}</small> })}
         </label>
     }
 }

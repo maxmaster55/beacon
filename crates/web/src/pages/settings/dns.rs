@@ -9,7 +9,10 @@ use crate::bind;
 use crate::fmt;
 use crate::store::store;
 use crate::ui::sheet::{read, SheetText};
-use crate::ui::{ListField, Panel, Toggle};
+use crate::ui::{Empty, Icon, ListField, Panel, Toggle};
+
+/// How many of the latest lookups show before asking for all.
+const LOOKUPS_SHOWN: usize = 8;
 
 #[component]
 pub fn Dns() -> impl IntoView {
@@ -55,6 +58,7 @@ pub fn Dns() -> impl IntoView {
             },
         );
     };
+    let all = RwSignal::new(false);
     let records = move || store.draft.with(|d| d.dns.records.iter().cloned().enumerate().collect::<Vec<_>>());
     view! {
         <Panel title="DNS and blocking" tag=move || format!("{} lookups today", store.snap.with(|s| fmt::count(s.dns.queries)))>
@@ -89,7 +93,7 @@ pub fn Dns() -> impl IntoView {
                                 <div class="item">
                                     <span class="grow"><b class="mono">{record.name}</b><span class="sub">{record.ip}</span></span>
                                     <button
-                                        class="more"
+                                        class="more danger"
                                         type="button"
                                         data-act="remove-record"
                                         on:click=move |_| {
@@ -108,8 +112,14 @@ pub fn Dns() -> impl IntoView {
                         .collect_view()
                 }}
             </div>
+            <Show when=move || records().is_empty()>
+                <Empty text="No names yet." />
+            </Show>
             <div class="actions">
-                <button class="more" type="button" data-act="add-record" on:click=add_record>"Add a name"</button>
+                <button class="primary small" type="button" data-act="add-record" on:click=add_record>
+                    <Icon name="plus" />
+                    "Add a name"
+                </button>
             </div>
         </Panel>
         <Panel title="Recent lookups">
@@ -122,7 +132,7 @@ pub fn Dns() -> impl IntoView {
                         <div class="list">
                             {lookups
                                 .iter()
-                                .take(40)
+                                .take(if all.get() { 40 } else { LOOKUPS_SHOWN })
                                 .map(|lookup| {
                                     view! {
                                         <div class="item">
@@ -142,6 +152,11 @@ pub fn Dns() -> impl IntoView {
             }}
             <div class="actions">
                 <button class="more" type="button" data-act="lookups" on:click=move |_| store.request(ClientMsg::Lookups)>"Refresh"</button>
+                <Show when=move || store.lookups.with(|lookups| lookups.len() > LOOKUPS_SHOWN)>
+                    <button class="more" type="button" on:click=move |_| all.update(|all| *all = !*all)>
+                        {move || if all.get() { "Show fewer" } else { "Show all" }}
+                    </button>
+                </Show>
             </div>
         </Panel>
     }

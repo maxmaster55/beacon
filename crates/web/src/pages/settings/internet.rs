@@ -26,13 +26,21 @@ pub fn Internet() -> impl IntoView {
             }
         })
     };
+    let kind = move || {
+        let up = store.snap.with(|s| s.internet.up);
+        match (up, store.draft.with(|d| d.wan.iface.is_empty())) {
+            (true, _) => "on",
+            (false, true) => "new",
+            (false, false) => "bad",
+        }
+    };
     let ports = Signal::derive(|| {
         let mut ports = vec![(String::new(), "Not chosen".to_owned())];
         ports.extend(wired_ports());
         ports
     });
     view! {
-        <Panel title="Internet" tag=tag>
+        <Panel title="Internet" tag=tag tag_kind=Signal::derive(kind)>
             <p>"How this box reaches your provider."</p>
             <Choice
                 label="Connection type"
@@ -59,7 +67,9 @@ pub fn Internet() -> impl IntoView {
             </Show>
             <Show when=move || mode.get() == WanMode::Shared>
                 <p>"Both sides share the home address range. Beacon provides DHCP, DNS and the device gateway; the modem keeps its internet connection. Turn off the modem's DHCP server."</p>
-                <TextField label="Modem address" bind=bind!(wan.gateway) placeholder="10.10.10.1" />
+                <div class="form wide">
+                    <TextField label="Modem address" bind=bind!(wan.gateway) placeholder="10.10.10.1" />
+                </div>
             </Show>
             <div>
                 <Toggle title="IPv6" about="Ask the provider for an IPv6 prefix and share it with the house." bind=bind!(wan.ipv6) />

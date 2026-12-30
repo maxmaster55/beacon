@@ -344,8 +344,14 @@ pub fn current(shared: &Shared, budget: &Budget, today: NaiveDate) -> (Period, O
     (period, figure.clone().filter(|_| in_force))
 }
 
+/// Where the last renewal that did not match the settings is kept, as
+/// `<the provider's>/<the setting>`.
+const RENEWAL_SAID_KEY: &str = "budget_renewal_said";
+
 /// Uses the provider's figure from now on. Says what was done, or why not.
-pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal> {
+/// In Activity that is said when a person `asked` for it, and for the first
+/// one: a program can bring a new figure every minute.
+pub fn set_reading(shared: &Shared, reading: Reading, asked: bool) -> Result<String, Refusal> {
     let budget = shared.stage.lock().unwrap().applied.budget.clone();
     let today = Local::now().date_naive();
     let (reading, renews) = check(reading, beacon_kit::now(), today, budget.reset_day)?;
@@ -373,7 +379,7 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal>
         beacon: counted,
     };
     let start = day_key(period.start);
-    {
+    let first = {
         let mut slot = shared.reading.lock().unwrap();
         let before = slot.as_ref().filter(|figure| figure.start == start);
         let figure = Figure {
@@ -382,11 +388,18 @@ pub fn set_reading(shared: &Shared, reading: Reading) -> Result<String, Refusal>
             adjust,
             first: Some(mark.after(before.and_then(|figure| figure.first))),
         };
+        let first = slot.is_none();
         keep(shared, &mut slot, Some(figure));
+        first
+    };
+    if asked || first {
+        shared.emit(text.clone());
     }
-    shared.emit(text.clone());
     if let Some(renews) = renews {
-        if renewal_in(renews.year(), renews.month(), budget.reset_day) != renews {
+        let differs = renewal_in(renews.year(), renews.month(), budget.reset_day) != renews;
+        let what = format!("{renews}/{}", budget.reset_day);
+        if differs && shared.db.get(RENEWAL_SAID_KEY).as_ref() != Some(&what) {
+            shared.db.set(RENEWAL_SAID_KEY, &what);
             shared.emit(format!(
                 "Your provider says the allowance renews on {}, but the data budget is set to renew on day {} of the month. Change it under Data budget if the provider is right.",
                 renews.format("%-d %B"),
@@ -431,7 +444,7 @@ impl ReadingFile {
             .and_then(|json| {
                 serde_json::from_str::<Reading>(&json).map_err(|e| Refusal::bad(&e.to_string()))
             })
-            .and_then(|reading| set_reading(shared, reading));
+            .and_then(|reading| set_reading(shared, reading, false));
         match taken {
             Err(refusal) if refusal.clock => {
                 if self.reported.as_deref() != Some(stamp.as_str()) {

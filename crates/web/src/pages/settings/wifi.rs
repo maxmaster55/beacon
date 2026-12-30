@@ -41,7 +41,7 @@ pub fn Wifi() -> impl IntoView {
     });
     let clients = move || {
         let n = store.snap.with(|s| s.devices.iter().filter(|d| d.online && matches!(d.medium, Medium::Wifi2 | Medium::Wifi5)).count());
-        fmt::plural(n, "client")
+        fmt::plural(n, "device")
     };
     view! {
         <Panel title="Wi-Fi" tag=clients>

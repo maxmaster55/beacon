@@ -155,6 +155,23 @@ fn Rules(
         let (down_now, up_now) = (number(current.limit_mbit), number(current.limit_up_mbit));
         let (choice, down, up) = (NodeRef::<html::Select>::new(), NodeRef::<html::Input>::new(), NodeRef::<html::Input>::new());
         let mac = mac.get_untracked();
+        let own = RwSignal::new(kind == "custom");
+        // What was chosen, and its two figures.
+        let limits = move || {
+            let number = |input| {
+                let text = read(input);
+                if text.is_empty() { Some(0) } else { text.parse::<u32>().ok() }
+            };
+            let kind = read_select(choice);
+            if kind != "custom" {
+                return Ok((kind, 0, 0));
+            }
+            match (number(down), number(up)) {
+                (Some(0), Some(_)) => Err("Enter its own download limit.".to_owned()),
+                (Some(down), Some(up)) => Ok((kind, down, up)),
+                _ => Err("Enter whole numbers of megabits.".to_owned()),
+            }
+        };
         store.sheet.ask(
             format!("Speed limit for {name}"),
             "Set",
@@ -167,36 +184,27 @@ fn Rules(
                         node_ref=choice
                         current=kind
                         options=pairs(&[("default", "The house default"), ("none", "No limit"), ("custom", "Its own")])
+                        on:change=move |_| own.set(read_select(choice) == "custom")
                     />
-                    <SheetText label="Its own: download, Mb/s" id="limit-down" node_ref=down value=down_now.clone() numeric=true />
-                    <SheetText label="Upload, Mb/s, if different" id="limit-up" node_ref=up value=up_now.clone() numeric=true />
-                    <p>"The house default is set under Fair sharing. A device with no limit is also never slowed for the data budget."</p>
-                    <p>"An access point (its type, below) has no house default and is not one of \"every device\" the data budget slows: everything behind it would share one limit. Its own limit, or holding it back, still applies."</p>
+                    <div class="form wide" hidden=move || !own.get()>
+                        <SheetText label="Download, Mb/s" id="limit-down" node_ref=down value=down_now.clone() numeric=true />
+                        <SheetText label="Upload, Mb/s" id="limit-up" node_ref=up value=up_now.clone() numeric=true placeholder="The same" />
+                    </div>
+                    <p class="note">"The house default is set under Fair sharing. A device with no limit is also never slowed for the data budget."</p>
+                    <p class="note">"An access point (set under Device type) has no house default and is not one of \"every device\" the data budget slows: everything behind it would share one limit. Its own limit, or holding it back, still applies."</p>
                 }
             },
             move || {
-                let number = |input| {
-                    let text = read(input);
-                    if text.is_empty() { Some(0) } else { text.parse::<u32>().ok() }
-                };
-                let (kind, down, up) = (read_select(choice), number(down), number(up));
-                let (Some(down), Some(up)) = (down, up) else {
-                    store.say("Enter whole numbers of megabits.");
-                    return;
-                };
-                if kind == "custom" && down == 0 {
-                    store.say("Enter its own download limit.");
-                    return;
-                }
+                let Ok((kind, down, up)) = limits() else { return };
                 store.edit(|d| {
                     let rule = d.rule_mut(&mac);
-                    let custom = kind == "custom";
-                    rule.limit_mbit = if custom { down } else { 0 };
-                    rule.limit_up_mbit = if custom { up } else { 0 };
+                    rule.limit_mbit = down;
+                    rule.limit_up_mbit = up;
                     rule.unlimited = kind == "none";
                 });
             },
         );
+        store.sheet.once(move || limits().map(|_| ()));
     };
     let default_limit = Memo::new(move |_| store.draft.with(|d| d.qos.default_limit_mbit));
 
@@ -268,7 +276,7 @@ fn Rules(
                     })
                 }
             >
-                <button class="more" type="button" data-act="limit" on:click=limit>"Set"</button>
+                <button class="more" type="button" data-act="limit" on:click=limit>"Change"</button>
             </SetRow>
             <SetRow
                 title="Hold back when the allowance runs low"
