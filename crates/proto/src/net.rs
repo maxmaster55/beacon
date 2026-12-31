@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
@@ -568,10 +568,24 @@ impl Tunnel {
 #[serde(default)]
 pub struct Qos {
     pub enabled: bool,
-    pub down_mbit: u32,
-    pub up_mbit: u32,
+    /// What the line really does, in Mb/s. A slow line's upload needs its
+    /// decimals: 2.8, not 3.
+    #[serde(serialize_with = "speed")]
+    pub down_mbit: f64,
+    #[serde(serialize_with = "speed")]
+    pub up_mbit: f64,
     /// Each way, for every device without a limit of its own. 0 for none.
     pub default_limit_mbit: u32,
+}
+
+/// Writes a whole speed without decimals. Beacon before 0.1.5 reads only
+/// those, and going back to it should cost no more than it has to.
+fn speed<S: serde::Serializer>(mbit: &f64, to: S) -> Result<S::Ok, S::Error> {
+    if mbit.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(mbit) {
+        to.serialize_u32(*mbit as u32)
+    } else {
+        to.serialize_f64(*mbit)
+    }
 }
 
 /// Keeps a name on the internet pointing at this router.
@@ -761,6 +775,25 @@ pub fn is_private_mac(mac: &str) -> bool {
 }
 
 impl Config {
+    /// The part of the line's speed, in percent, that fair sharing holds it
+    /// to, so that the queue forms in this router and not in the modem.
+    ///
+    /// With a modem on the home subnet the line behind it is most often DSL.
+    /// What such a line spends on each packet depends on its kind (ATM or
+    /// PTM), which cannot be seen from here, so more is left free.
+    pub fn line_share(&self) -> u32 {
+        match self.wan.mode {
+            WanMode::Shared => 85,
+            _ => 95,
+        }
+    }
+
+    /// The speeds fair sharing holds the line to, down and up, in kbit/s.
+    pub fn line_kbit(&self) -> (u64, u64) {
+        let kbit = |mbit: f64| (mbit * f64::from(self.line_share()) * 10.0).round() as u64;
+        (kbit(self.qos.down_mbit), kbit(self.qos.up_mbit))
+    }
+
     pub fn rule_for(&self, mac: &str) -> Option<&DeviceRule> {
         self.devices.iter().find(|rule| rule.mac == mac)
     }

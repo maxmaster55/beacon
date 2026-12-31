@@ -18,6 +18,7 @@ mod observe;
 mod ops;
 mod provider;
 mod render;
+mod shape;
 mod stage;
 mod system;
 mod tunnel;

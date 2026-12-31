@@ -191,6 +191,8 @@ pub const CHANNELS_5G: [u16; 8] = [36, 40, 44, 48, 149, 153, 157, 161];
 
 /// The fastest a speed limit may be, in Mb/s: beyond it, it is no limit.
 const MAX_MBIT: u32 = 10_000;
+/// The slowest line fair sharing takes, in Mb/s.
+const MIN_LINE_MBIT: f64 = 0.1;
 
 /// Checks `config` and returns it tidied (trimmed, hardware addresses in
 /// lower case, empty device rules dropped), or the first problem found.
@@ -536,7 +538,16 @@ pub fn check(mut config: Config) -> Result<Config, String> {
     check_disguise(&mut config.disguise)?;
 
     // ---- The rest ----
-    if config.qos.enabled && (config.qos.down_mbit == 0 || config.qos.up_mbit == 0) {
+    let qos = &mut config.qos;
+    for mbit in [&mut qos.down_mbit, &mut qos.up_mbit] {
+        if !mbit.is_finite() || *mbit < 0.0 {
+            return Err("Fair sharing: a speed is a number of Mb/s, such as 21 or 2.8.".into());
+        }
+        // To the kbit/s, which is what the queues count in. Not refused when
+        // it is too high: older settings may hold such a speed, and must load.
+        *mbit = ((*mbit * 1000.0).round() / 1000.0).min(f64::from(MAX_MBIT));
+    }
+    if qos.enabled && (qos.down_mbit == 0.0 || qos.up_mbit == 0.0) {
         return Err("Fair sharing needs your line's real download and upload speeds.".into());
     }
     config.ddns.hostname = config.ddns.hostname.trim().to_ascii_lowercase();
@@ -697,6 +708,10 @@ pub fn conflicts(config: &Config) -> Result<(), String> {
                 rule.fixed_ip
             ));
         }
+    }
+    let slowest = config.qos.down_mbit.min(config.qos.up_mbit);
+    if config.qos.enabled && slowest < MIN_LINE_MBIT {
+        return Err("Fair sharing: a line's speed is at least 0.1 Mb/s.".into());
     }
     let mut nets = vec![("home network", lan)];
     if config.wifi.enabled && config.wifi.guest.enabled {
@@ -1833,6 +1848,44 @@ mod tests {
                 c.wan.gateway = "192.168.1.254".into();
             },
             "same addresses",
+        );
+    }
+
+    #[test]
+    fn line_speeds_are_checked_and_named_with_their_decimals() {
+        let with = |down: f64, up: f64| {
+            let mut config = sample();
+            config.qos.enabled = true;
+            (config.qos.down_mbit, config.qos.up_mbit) = (down, up);
+            check(config)
+        };
+        let new = with(21.0, 2.8).unwrap();
+        conflicts(&new).unwrap();
+        assert_eq!(with(21.0, 2.800_04).unwrap().qos.up_mbit, 2.8);
+        for (down, up) in [(0.0, 2.8), (21.0, 0.0), (21.0, 0.0004)] {
+            assert!(with(down, up)
+                .unwrap_err()
+                .contains("real download and upload"));
+        }
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(with(21.0, bad).unwrap_err().contains("such as 21 or 2.8"));
+        }
+        let config = with(21.0, 0.05).unwrap();
+        assert!(conflicts(&config).unwrap_err().contains("at least 0.1"));
+        // Settings from before may hold these, and have to load.
+        for fast in [20_000.0, f64::MAX] {
+            let config = with(fast, fast).unwrap();
+            conflicts(&config).unwrap();
+            assert_eq!(config.line_kbit(), (9_500_000, 9_500_000));
+        }
+        let mut old = new.clone();
+        (old.qos.down_mbit, old.qos.up_mbit) = (20.0, 3.0);
+        assert_eq!(
+            changes(&old, &new, &|_| String::new()),
+            [
+                "Line download speed in Mb/s: 20 to 21",
+                "Line upload speed in Mb/s: 3 to 2.8",
+            ]
         );
     }
 

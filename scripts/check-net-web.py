@@ -511,6 +511,14 @@ PROBE = r"""
 
     // Limits: the house default, and what the budget does when it runs low.
     await go("settings/sharing");
+    const speed = () => $('[data-path="qos.up_mbit"]');
+    const usual = speed().value;
+    type(speed(), "1,000");
+    await rep("a line speed that may mean two things is refused", await until(() => /such as 21 or 2\.8/.test($("#toast-text").textContent) && speed().value === usual), speed().value);
+    type(speed(), "2,8");
+    await rep("a line speed takes decimals, also after a comma", await until(() => /1 change is/.test(barText()) && speed().value === "2.8"), `${speed().value}, ${barText()}`);
+    type(speed(), usual);
+    await rep("and can be put back", await until(() => !/change is/.test(barText())), barText());
     type($('[data-path="qos.default_limit_mbit"]'), "20");
     await rep("a house default limit is a change to apply", await until(() => /1 change is/.test(barText())), barText());
     await go("settings/budget");

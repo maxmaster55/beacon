@@ -45,12 +45,63 @@ pub struct Observed {
     pub wan_tx: u64,
     /// True when `wan_rx` and `wan_tx` come from Beacon's line counters.
     pub line_counted: bool,
+    /// True when `wan_rx` is what fair sharing's download queue was given,
+    /// which is more than the rules see: they come after it.
+    pub line_queued: bool,
     /// True when each device's downloads could be read.
     pub metered: bool,
     pub connections: u64,
     /// Packets from the internet dropped since the rules were loaded.
     pub dropped: u64,
     pub peers: Vec<PeerSeen>,
+}
+
+/// A queue, or a hook for filters, on one of the ports.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Queue {
+    pub dev: String,
+    pub kind: String,
+    pub handle: String,
+    /// It has the port to itself, rather than being part of another queue.
+    pub root: bool,
+    /// The number of the list of filters it uses, or 0 when that is its own.
+    pub block: u64,
+}
+
+/// `tc qdisc show`. Not its JSON: one queue of a kind that `tc` cannot put
+/// in JSON, on any port, spoils that for all of them.
+pub fn parse_queues(text: &str) -> Vec<Queue> {
+    let queue = |line: &str| {
+        let words: Vec<&str> = line.strip_prefix("qdisc ")?.split_whitespace().collect();
+        let after = |key: &str| {
+            let at = words.iter().position(|word| *word == key)?;
+            words.get(at + 1).copied()
+        };
+        Some(Queue {
+            dev: after("dev")?.to_owned(),
+            kind: words.first()?.to_string(),
+            handle: words.get(1)?.to_string(),
+            root: words.contains(&"root"),
+            block: after("ingress_block")
+                .and_then(|block| block.parse().ok())
+                .unwrap_or(0),
+        })
+    };
+    text.lines().filter_map(queue).collect()
+}
+
+/// `tc -s -j filter show block`: the bytes its filters have sent on to
+/// another device.
+pub fn parse_redirected(json: &str) -> Option<u64> {
+    let filters: Vec<Value> = serde_json::from_str(json).ok()?;
+    let actions = filters
+        .iter()
+        .filter_map(|filter| filter["options"]["actions"].as_array());
+    actions
+        .flatten()
+        .filter(|action| action["kind"] == "mirred")
+        .filter_map(|action| action["stats"]["bytes"].as_u64())
+        .reduce(|all, bytes| all + bytes)
 }
 
 /// `ip -j addr`: every interface except loopback, with its first IPv4 address.
@@ -331,6 +382,17 @@ mod tests {
             (1731662800, 1000, 2000)
         );
         assert_eq!(peers[1].endpoint, "");
+    }
+
+    #[test]
+    fn redirected_bytes_come_from_the_redirect_alone() {
+        // `tc -s -j filter show block 3050`, iproute2 6.19, shortened.
+        let json = r#"[{"protocol":"ip","pref":1,"kind":"flower","chain":0},
+            {"protocol":"ip","pref":1,"kind":"flower","chain":0,"options":{"handle":1,"actions":[{"order":1,"kind":"gact","control_action":{"type":"pass"},"stats":{"bytes":555,"packets":5,"drops":0}}]}},
+            {"protocol":"ip","pref":4,"kind":"flower","chain":0,"options":{"handle":1,"actions":[{"order":1,"kind":"mirred","mirred_action":"redirect","to_dev":"beacon-down","stats":{"bytes":30400,"packets":21,"drops":0}}]}}]"#;
+        assert_eq!(parse_redirected(json), Some(30400));
+        assert_eq!(parse_redirected("Cannot find block"), None);
+        assert_eq!(parse_redirected("[]"), None);
     }
 
     #[test]

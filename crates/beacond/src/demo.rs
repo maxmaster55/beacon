@@ -293,6 +293,7 @@ impl Demo {
             wan_rx: state.wan_rx,
             wan_tx: state.wan_tx,
             line_counted: true,
+            line_queued: false,
             metered: true,
             connections: 1100 + (noise(tick, 7) * 300.0) as u64,
             dropped: state.dropped,

@@ -22,9 +22,11 @@ home-server manager, and now lives here on its own.
 
 The firewall rules and DNS settings are tested with real traffic in a real
 kernel and a real dnsmasq, inside network namespaces. So are applying and
-undoing with systemd-networkd, and the remote server with sing-box. Nothing
-here has run on a real router yet: the parts that drive hostapd, pppd,
-WireGuard and `tc` are written from their documentation and are untested.
+undoing with systemd-networkd, the remote server with sing-box, and fair
+sharing for a modem on the home subnet. Nothing here has run on a real
+router yet: the parts that drive hostapd, pppd and WireGuard, and fair
+sharing for the other connection types, are written from their
+documentation and are untested.
 Expect problems on first contact, and read "Before Beacon touches a real
 network" below.
 
@@ -75,6 +77,8 @@ Apply; read [this](#before-beacon-touches-a-real-network) before you do.
   ```sh
   cd /usr/local && sudo mv bin/beacond.prev bin/beacond && sudo rm -r share/beacon/web && sudo mv share/beacon/web.prev share/beacon/web && sudo systemctl restart beacon
   ```
+
+  To a version before 0.1.5, first see the end of [Fair sharing](#fair-sharing).
 
 - **Removing.** `sudo beacon-uninstall` removes Beacon and keeps its
   settings; `--purge` deletes those as well. Restart the machine
@@ -147,7 +151,7 @@ version you can load again.
 | DHCP, DNS, blocking | A `dnsmasq` that `beacond` runs and restarts if it dies |
 | Wi-Fi | A `hostapd` that `beacond` runs |
 | PPPoE | A `pppd` that `beacond` runs |
-| Fair sharing | `tc` with CAKE on the internet port and the home bridge |
+| Fair sharing | `tc` with CAKE on the internet port and the home bridge. With the modem on the home subnet: CAKE behind a `prio` queue on the modem's port, and on a `beacon-down` device; see [below](#fair-sharing) |
 | Remote server | A `sing-box` that `beacond` runs, a `beacon-tun` device, and routing rules 3050 and 3051 with table 3050 |
 
 Beacon only ever touches its own tables and its own units, so other rules on
@@ -220,7 +224,9 @@ What Beacon counts, in its own firewall rules:
 
 - **The line** is everything the router itself exchanges with the
   internet: what it routes for home devices, its own updates and
-  blocklists, its containers, and the VPN.
+  blocklists, its containers, and the VPN. With the modem on the home subnet
+  and fair sharing on, it also has the packets that fair sharing drops to
+  slow a sender down, as the provider does. A device's own count does not.
 - **A device's upload** is what it sends out to the internet through the
   router.
 - **A device's download** is what the router passes it from any address
@@ -325,6 +331,71 @@ IPv6), what VPN devices and the router's containers send, and traffic
 between devices at home always go at full speed. With the modem on
 the home subnet, nothing Beacon does to the modem's own hardware address
 can hold the home network's downloads, which reach it from the modem.
+
+## Fair sharing
+
+When a line is full, packets wait in the modem, in one long queue, and a
+game waits behind an upload. Fair sharing holds the internet to a little
+less than the line can do. The queue then forms in Beacon, where
+[CAKE](https://www.bufferbloat.net/projects/codel/wiki/Cake/) keeps it short
+and lets the devices take turns. It needs the line's real speeds, as a speed
+test measures them with nothing else running. They may have decimals.
+
+With DHCP, a fixed address or PPPoE, CAKE is on the internet port for
+uploads and on the home bridge for downloads, at 95% of those speeds.
+
+With the modem on the home subnet, the modem's port also carries what
+devices at home send each other, so it works on packets, not on the port:
+
+- **Uploads** are what leaves the modem's port for an address outside the
+  home. They go through CAKE behind a small `prio` queue on that port.
+- **Downloads** are what enters it from an address outside. They go through
+  CAKE on a device called `beacon-down`.
+- **Everything else** passes both: traffic at home, ARP, DHCP, broadcast,
+  multicast, and networks you reach through another device at home (Settings,
+  Static routes). What the router itself, its containers and its VPNs
+  exchange with the internet is included.
+- **Each device gets the same share**, and within it each connection. CAKE
+  finds the device behind the router's address, so many connections do not
+  buy a bigger share. The router counts as a device, and so does each of its
+  containers. What goes through the [remote
+  server](#going-out-through-a-remote-server) is one connection of the
+  router's, and is not shared out by device.
+- **The speed is 85% of what you enter**, and each packet counts as 44 bytes
+  bigger than it is. A modem on the home subnet usually has a DSL line, and
+  what such a line adds to a packet depends on its kind: PTM adds up to about
+  30 bytes, ATM cuts everything into cells and adds a tenth or more. Beacon
+  cannot see which it is. This leaves room for either; on a PTM line it is
+  more than needed. To tune it, fill the line and watch ping: if it climbs,
+  enter lower speeds; if not, try higher ones.
+- **IPv6 is not included.** Beacon has none in this mode. If the modem hands
+  out its own, switch that off there, or it fills the line past the queues.
+- A device on the modem's own Wi-Fi that uses the modem as its gateway never
+  reaches Beacon, and is not included either.
+- **A public name used at home.** If a device at home opens something at home
+  by the name the internet knows it by, its traffic goes to the modem and
+  back, and is held to the line's speed. A DNS record for that name with the
+  home address (Settings, DNS) keeps it at home.
+
+`tc -s qdisc` shows both queues and what passed them. What Beacon adds
+carries marks of its own (handle `bea:`, filter block 3050, the name
+`beacon-down`), and it removes only that. If something else already queues or
+filters traffic on that port, Beacon refuses to switch fair sharing on and
+says so. Switching it off in Settings takes it all away. To do that by hand,
+with `eno1` the modem's port, stop Beacon first, or it puts back what is
+missing. Until it runs again there is no DHCP and no DNS:
+
+```sh
+sudo systemctl stop beacon
+sudo tc qdisc del dev eno1 ingress; sudo tc qdisc del dev eno1 root; sudo ip link del beacon-down
+```
+
+Beacon before 0.1.5 does not start with settings that hold a speed with
+decimals, and does not clear these queues. Before you go back to one, enter
+whole numbers, switch fair sharing off, apply, and press Keep.
+
+`check-fair-sharing.py` tests all of this with real traffic over a pretend
+line of 21 Mb/s down and 2.8 up. It has not been tried on a real one.
 
 ## Going out through a remote server
 
@@ -463,6 +534,7 @@ python3 scripts/check-shared-subnet.py   # the same for a modem on the home subn
 sudo python3 scripts/check-net-apply.py   # beacond for real, in namespaces: apply, undo, restart
 sudo python3 scripts/check-net-tunnel.py  # the remote server, with real sing-box traffic
 sudo python3 scripts/check-disguise.py    # getting past site filters, with real TLS
+sudo python3 scripts/check-fair-sharing.py   # fair sharing with a modem on the home subnet
 sh scripts/check-install.sh           # what the installer would do, changing nothing
 python3 scripts/check-net-server.py   # beacond over HTTP and WebSocket
 python3 scripts/check-net-web.py      # the page in a headless browser
