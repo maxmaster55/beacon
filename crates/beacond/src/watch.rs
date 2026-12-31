@@ -437,9 +437,10 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         reading_file.poll(&shared);
         let date = local.date_naive();
         let (period, figure) = budget::current(&shared, &config.budget, date);
-        if line_counted != Some(seen.line_counted) {
+        let source = (seen.line_counted, seen.line_queued);
+        if line_counted != Some(source) {
             (line_down, line_up) = (Counter::default(), Counter::default());
-            line_counted = Some(seen.line_counted);
+            line_counted = Some(source);
         }
         let line = Used {
             down: line_down.take(seen.wan_rx),

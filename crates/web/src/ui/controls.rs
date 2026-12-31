@@ -309,6 +309,52 @@ where
     }
 }
 
+/// A speed in Mb/s as typed. Its decimals may follow a comma: on some phones
+/// that is the only key for them. "1,000" could mean either, so it is refused.
+fn speed(text: &str) -> Option<f64> {
+    let text = match text.split_once(',') {
+        Some((_, decimals)) if decimals.len() == 3 => return None,
+        Some((whole, decimals)) => format!("{whole}.{decimals}"),
+        None => text.to_owned(),
+    };
+    let plain = text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    text.parse()
+        .ok()
+        .filter(|speed| plain && *speed <= 10_000.0)
+}
+
+/// A labelled box for a speed that may have decimals.
+#[component]
+pub fn SpeedField(label: &'static str, bind: Bind<f64>) -> impl IntoView {
+    let value = bind.memo();
+    view! {
+        <label class="field">
+            <span class="field-label">{label}</span>
+            <input
+                type="text"
+                inputmode="decimal"
+                data-path=bind.path
+                data-kind="decimal"
+                prop:value=move || value.get().to_string()
+                autocomplete="off"
+                on:change=move |ev| {
+                    match speed(value_of(&ev).trim()) {
+                        Some(speed) => {
+                            bind.write(speed);
+                            // As it was understood, also when that is what it was.
+                            reset(&ev, &speed.to_string());
+                        }
+                        None => {
+                            store().say("Enter a speed in Mb/s, such as 21 or 2.8.");
+                            reset(&ev, &value.get_untracked().to_string());
+                        }
+                    }
+                }
+            />
+        </label>
+    }
+}
+
 /// Several values in one box, separated by commas, spaces or lines.
 #[component]
 pub fn ListField(label: &'static str, #[prop(into)] hint: TextProp, bind: Bind<Vec<String>>) -> impl IntoView {

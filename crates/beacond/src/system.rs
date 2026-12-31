@@ -14,11 +14,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::demo::Demo;
-use crate::observe::{self, Host, Observed};
-use crate::render::{self, Enforced, Rendered, METER_TABLE, TABLE};
-use crate::tunnel;
 use crate::disguise;
+use crate::observe::{self, Host, Observed};
+use crate::render::{self, Enforced, Rendered, DOWN_IFACE, METER_TABLE, TABLE};
 use crate::wrap::Wrap;
+use crate::{shape, tunnel};
 
 /// Where systemd-networkd reads units that last until the next boot. Using
 /// it means removing Beacon and rebooting gives the machine back untouched.
@@ -396,11 +396,28 @@ struct Children {
     /// was last put on: ppp0 is a new one after every reconnect.
     tc: Vec<Vec<String>>,
     shaped: HashMap<String, u32>,
+    /// The modem's port, when `tc` is what `shape` puts there as one.
+    shared_port: Option<String>,
     /// Whether programs an earlier beacond left running were looked for.
     cleared: bool,
 }
 
 impl Children {
+    /// Takes note of the interfaces the shared subnet's queues are on.
+    fn note_shared(&mut self) {
+        for dev in self
+            .shared_port
+            .iter()
+            .map(String::as_str)
+            .chain([DOWN_IFACE])
+        {
+            match ifindex(dev) {
+                Some(index) => self.shaped.insert(dev.to_owned(), index),
+                None => self.shaped.remove(dev),
+            };
+        }
+    }
+
     /// Starts the disguise if it should run and does not, and gives it its
     /// settings. True when it was started.
     fn disguise(&mut self) -> Result<bool, String> {
@@ -433,7 +450,7 @@ fn tc_dev(line: &[String]) -> &str {
 }
 
 /// The kernel's number for an interface, if it exists.
-fn ifindex(dev: &str) -> Option<u32> {
+pub(crate) fn ifindex(dev: &str) -> Option<u32> {
     std::fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))
         .ok()?
         .trim()
@@ -530,6 +547,8 @@ impl Real {
             // One failed look does not mean that every cable was pulled.
             if let Ok(json) = listed {
                 *last = observe::parse_links(&json);
+                // Not a port: downloads wait there for their turn.
+                last.retain(|link| link.name != DOWN_IFACE);
             }
             last.clone()
         };
@@ -555,6 +574,13 @@ impl Real {
         };
         if let (Some(down), Some(up)) = (counters.get("line_down"), counters.get("line_up")) {
             (seen.wan_rx, seen.wan_tx, seen.line_counted) = (down.1, up.1, true);
+            // What the download queue drops, to slow the sender down, has
+            // been over the line, and the provider counts it.
+            if config.qos.enabled && config.wan.mode == beacon_proto::net::WanMode::Shared {
+                if let Some(bytes) = shape::given().await {
+                    (seen.wan_rx, seen.line_queued) = (bytes, true);
+                }
+            }
         } else {
             let counter = |dev: &str, name: &str| {
                 std::fs::read_to_string(format!("/sys/class/net/{dev}/statistics/{name}"))
@@ -796,6 +822,8 @@ impl Real {
             }
             children.tc.clear();
             children.shaped.clear();
+            children.shared_port = None;
+            log.extend(shape::clear().await);
             children.steered = None;
             children.wrap = None;
             children.disguise = None;
@@ -995,7 +1023,39 @@ impl Real {
         children.steered = None;
         children.tc.clone_from(&rendered.tc);
         children.shaped.clear();
-        for line in &rendered.tc {
+        children.shared_port = shared_mode.then(|| config.wan.iface.clone());
+        if shared_mode {
+            let (done, left) = shape::clear_whole_ports(self.whole_ports()).await;
+            log.extend(done);
+            self.note_whole_ports(&left);
+            // Not there yet, such as a USB network card: `shape` does it then.
+            let there = ifindex(&config.wan.iface).is_some();
+            if rendered.tc.is_empty() || !there {
+                log.extend(shape::clear().await);
+            } else {
+                log.extend(shape::set(&rendered.tc).await?);
+                children.note_shared();
+            }
+        } else {
+            log.extend(shape::clear().await);
+            self.queue_whole_ports(&mut children, &rendered.tc, &mut log)
+                .await?;
+        }
+        drop(children);
+        // networkd's reload took our routing rules away.
+        self.steer().await;
+        Ok(log)
+    }
+
+    /// Sets the queues of every way of connecting but a shared subnet, where
+    /// each has a port to itself.
+    async fn queue_whole_ports(
+        &self,
+        children: &mut Children,
+        lines: &[Vec<String>],
+        log: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for line in lines {
             // ppp0 is not there until the provider has answered. `shape` does
             // it then.
             let dev = tc_dev(line);
@@ -1012,11 +1072,25 @@ impl Real {
                 Err(_) if args.get(1) == Some(&"del") => {}
                 Err(e) => return Err(e),
             }
+            let mut ports = self.whole_ports();
+            ports.retain(|port| port != dev);
+            if args.get(1) != Some(&"del") {
+                ports.push(dev.to_owned());
+            }
+            self.note_whole_ports(&ports);
         }
-        drop(children);
-        // networkd's reload took our routing rules away.
-        self.steer().await;
-        Ok(log)
+        Ok(())
+    }
+
+    /// The ports that [`Self::queue_whole_ports`] gave a queue, kept in a
+    /// file: a shared subnet has to take them away, also after a restart.
+    fn whole_ports(&self) -> Vec<String> {
+        let list = std::fs::read_to_string(self.run.join("queues")).unwrap_or_default();
+        list.lines().map(str::to_owned).collect()
+    }
+
+    fn note_whole_ports(&self, ports: &[String]) {
+        let _ = std::fs::write(self.run.join("queues"), ports.join("\n"));
     }
 
     /// Writes dnsmasq's settings and starts it with them, if they are new.
@@ -1074,6 +1148,22 @@ impl Real {
     /// last set: ppp0 when the provider reconnects, a USB network card.
     async fn shape(&self) {
         let mut children = self.children.lock().await;
+        if let Some(port) = children.shared_port.clone() {
+            let index = ifindex(&port);
+            let new = index.is_some() && index != children.shaped.get(&port).copied();
+            // Something took the download queue away, or switched it off.
+            let queue = children.shaped.get(DOWN_IFACE).copied();
+            let stuck = queue.is_some() && (queue != ifindex(DOWN_IFACE) || !shape::passes());
+            if children.tc.is_empty() || !(new || stuck) {
+                return;
+            }
+            if let Err(e) = shape::set(&children.tc).await {
+                beacon_kit::log!("{e}");
+            }
+            // Also after a failure, or it would be tried every two seconds.
+            children.note_shared();
+            return;
+        }
         for line in children.tc.clone() {
             let dev = tc_dev(&line);
             let index = ifindex(dev);

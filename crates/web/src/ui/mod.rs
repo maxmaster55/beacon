@@ -11,6 +11,6 @@ pub mod sheet;
 pub mod toast;
 
 pub use controls::{
-    pairs, word, Choice, Filters, ListField, NumberField, SelectField, SetRow, Switch, TextField, Toggle,
+    pairs, word, Choice, Filters, ListField, NumberField, SelectField, SetRow, SpeedField, Switch, TextField, Toggle,
 };
 pub use layout::{Blob, Empty, Icon, Panel, Stat, Tag};

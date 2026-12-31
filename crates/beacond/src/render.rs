@@ -31,6 +31,12 @@ const FROM_INTERNET: &str = "0x01000000";
 /// The second access point's interface, for guests.
 pub const GUEST_AP: &str = "wl-guest";
 pub const PPP_IFACE: &str = "ppp0";
+/// What Beacon puts on the modem's port for fair sharing in a shared subnet,
+/// by the marks that tell it from anyone else's: the device downloads queue
+/// on, the handle of its queues, and the number of its list of filters.
+pub const DOWN_IFACE: &str = "beacon-down";
+pub const QUEUE_HANDLE: &str = "bea:";
+pub const FILTER_BLOCK: u64 = 3050;
 const HEADER: &str =
     "# Written by Beacon. Edits here are overwritten; change settings in Beacon instead.\n";
 
@@ -1285,6 +1291,9 @@ pub fn pppd(config: &Config) -> String {
 }
 
 pub fn tc(config: &Config) -> Vec<Vec<String>> {
+    if config.wan.mode == WanMode::Shared {
+        return shared_tc(config);
+    }
     let wan = wan_dev(config);
     let line = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     if !config.qos.enabled {
@@ -1295,7 +1304,8 @@ pub fn tc(config: &Config) -> Vec<Vec<String>> {
     }
     // Shape a little under the line's speed so the queue forms here, where
     // it can be shared fairly, and not in the provider's equipment.
-    let rate = |mbit: u32| format!("{}kbit", mbit * 950);
+    let (down, up) = config.line_kbit();
+    let rate = |kbit: u64| format!("{kbit}kbit");
     vec![
         line(&[
             "qdisc",
@@ -1305,7 +1315,7 @@ pub fn tc(config: &Config) -> Vec<Vec<String>> {
             "root",
             "cake",
             "bandwidth",
-            &rate(config.qos.up_mbit),
+            &rate(up),
             "nat",
         ]),
         line(&[
@@ -1316,9 +1326,103 @@ pub fn tc(config: &Config) -> Vec<Vec<String>> {
             "root",
             "cake",
             "bandwidth",
-            &rate(config.qos.down_mbit),
+            &rate(down),
         ]),
     ]
+}
+
+/// Fair sharing with the modem on the home subnet. The modem's port carries
+/// the home's own traffic as well as the internet's, so CAKE cannot have the
+/// whole port: only what goes to, or comes from, an address outside the home
+/// is sent through it. A device on the modem's own Wi-Fi enters and leaves by
+/// this port, but each of its packets has an outside address only once: on
+/// the way out to the modem, and on the way in from it.
+///
+/// Empty when it is off. `shape` takes away what was there before, so these
+/// only add, and fail where someone else's queue is in the way.
+fn shared_tc(config: &Config) -> Vec<Vec<String>> {
+    if !config.qos.enabled {
+        return Vec::new();
+    }
+    let port = &config.wan.iface;
+    let (down, up) = config.line_kbit();
+    // A device gets its share first, whatever it does with it, and then each
+    // of its connections. That holds only within one class of traffic, and a
+    // sender chooses its class, so there is one. `nat` finds the device
+    // behind the router's address. `overhead`: what a line spends on a packet
+    // besides the packet, at most, but for ATM's cells; `line_share` leaves
+    // room for those.
+    let cake = |kbit: u64, hosts: &str| {
+        format!("cake bandwidth {kbit}kbit besteffort {hosts} nat overhead 44")
+    };
+    // Never the internet's: the home network, devices that gave themselves
+    // an address, and networks behind another device at home.
+    let lan = lan_net(config);
+    let mut local = vec![lan.cidr(), "169.254.0.0/16".to_owned()];
+    let at_home =
+        |via: &str| via != config.wan.gateway && via.parse().is_ok_and(|ip| lan.contains(ip));
+    let routes = config
+        .routes
+        .iter()
+        .filter(|r| r.enabled && at_home(&r.via));
+    local.extend(routes.map(|r| r.dest.clone()));
+    // Multicast, and broadcast to everyone.
+    let groups = "224.0.0.0/3";
+
+    let mut lines = vec![
+        format!(
+            "qdisc add dev {DOWN_IFACE} root handle {QUEUE_HANDLE} {} ingress",
+            cake(down, "dual-dsthost")
+        ),
+        // The internet's band goes first: it is held to the line's speed, so
+        // it takes next to nothing from the other, which has the port's full
+        // speed. Whatever no filter picks is the home's own.
+        format!(
+            "qdisc add dev {port} root handle {QUEUE_HANDLE} prio bands 2 priomap{}",
+            " 1".repeat(16)
+        ),
+        format!("qdisc add dev {port} parent {QUEUE_HANDLE}2 fq_codel"),
+        // Not on an ifb as downloads are: on the way to one the kernel forgets
+        // which connection a packet is of, and from its outside addresses
+        // alone `nat` cannot tell who sent it.
+        format!(
+            "qdisc add dev {port} parent {QUEUE_HANDLE}1 {}",
+            cake(up, "dual-srchost")
+        ),
+        format!("qdisc add dev {port} ingress_block {FILTER_BLOCK} ingress"),
+    ];
+    // The first filter that fits decides, and the last one takes the rest.
+    let mut filters = |on: String, keys: Vec<String>, home: &str, internet: &str| {
+        for (i, key) in keys.iter().enumerate() {
+            let pref = i + 1;
+            lines.push(format!(
+                "filter add {on} protocol ip pref {pref} flower {key} {home}"
+            ));
+        }
+        let pref = keys.len() + 1;
+        lines.push(format!(
+            "filter add {on} protocol ip pref {pref} flower {internet}"
+        ));
+    };
+    let keys = |way: &str| {
+        let mut keys: Vec<_> = local.iter().map(|net| format!("{way} {net}")).collect();
+        keys.push(format!("dst_ip {groups}"));
+        keys
+    };
+    filters(
+        format!("dev {port} parent {QUEUE_HANDLE}"),
+        keys("dst_ip"),
+        &format!("classid {QUEUE_HANDLE}2"),
+        &format!("classid {QUEUE_HANDLE}1"),
+    );
+    filters(
+        format!("block {FILTER_BLOCK}"),
+        keys("src_ip"),
+        "action pass",
+        &format!("action mirred egress redirect dev {DOWN_IFACE}"),
+    );
+    let words = |line: String| line.split(' ').map(str::to_owned).collect();
+    lines.into_iter().map(words).collect()
 }
 
 #[cfg(test)]
@@ -1397,8 +1501,8 @@ mod tests {
         config.dns.block_ads = true;
         config.dns.deny = vec!["ads.example".into()];
         config.qos.enabled = true;
-        config.qos.down_mbit = 100;
-        config.qos.up_mbit = 20;
+        config.qos.down_mbit = 100.0;
+        config.qos.up_mbit = 20.0;
         config.routes.push(Route {
             id: 5,
             dest: "10.20.0.0/16".into(),
@@ -1810,6 +1914,116 @@ mod tests {
             "qdisc replace dev br-lan root cake bandwidth 95000kbit"
         );
         assert_eq!(tc(&router())[0].join(" "), "qdisc del dev enp1s0 root");
+        assert_eq!(tc(&router())[1].join(" "), "qdisc del dev br-lan root");
+        let mut slow = full();
+        slow.wan.mode = WanMode::Pppoe;
+        slow.qos.up_mbit = 2.8;
+        assert_eq!(
+            tc(&slow)[0].join(" "),
+            "qdisc replace dev ppp0 root cake bandwidth 2660kbit nat"
+        );
+    }
+
+    /// The house whose modem shares its subnet, with its line's real speeds.
+    fn shared() -> Config {
+        let mut config = router();
+        config.wan.mode = WanMode::Shared;
+        config.wan.iface = "eno1".into();
+        config.wan.ipv6 = false;
+        config.wan.gateway = "10.10.10.1".into();
+        config.lan.address = "10.10.10.254".into();
+        config.dhcp.start = "10.10.10.50".into();
+        config.dhcp.end = "10.10.10.240".into();
+        config.qos.enabled = true;
+        config.qos.down_mbit = 21.0;
+        config.qos.up_mbit = 2.8;
+        crate::validate::check(config).unwrap()
+    }
+
+    fn joined(config: &Config) -> Vec<String> {
+        tc(config).iter().map(|line| line.join(" ")).collect()
+    }
+
+    #[test]
+    fn in_a_shared_subnet_each_direction_has_a_queue_of_its_own() {
+        assert_eq!(
+            joined(&shared()),
+            [
+                "qdisc add dev beacon-down root handle bea: cake bandwidth 17850kbit besteffort dual-dsthost nat overhead 44 ingress",
+                "qdisc add dev eno1 root handle bea: prio bands 2 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1",
+                "qdisc add dev eno1 parent bea:2 fq_codel",
+                "qdisc add dev eno1 parent bea:1 cake bandwidth 2380kbit besteffort dual-srchost nat overhead 44",
+                "qdisc add dev eno1 ingress_block 3050 ingress",
+                "filter add dev eno1 parent bea: protocol ip pref 1 flower dst_ip 10.10.10.0/24 classid bea:2",
+                "filter add dev eno1 parent bea: protocol ip pref 2 flower dst_ip 169.254.0.0/16 classid bea:2",
+                "filter add dev eno1 parent bea: protocol ip pref 3 flower dst_ip 224.0.0.0/3 classid bea:2",
+                "filter add dev eno1 parent bea: protocol ip pref 4 flower classid bea:1",
+                "filter add block 3050 protocol ip pref 1 flower src_ip 10.10.10.0/24 action pass",
+                "filter add block 3050 protocol ip pref 2 flower src_ip 169.254.0.0/16 action pass",
+                "filter add block 3050 protocol ip pref 3 flower dst_ip 224.0.0.0/3 action pass",
+                "filter add block 3050 protocol ip pref 4 flower action mirred egress redirect dev beacon-down",
+            ]
+        );
+    }
+
+    #[test]
+    fn in_a_shared_subnet_the_home_bridge_is_never_shaped() {
+        let mut config = shared();
+        assert!(!joined(&config).iter().any(|line| line.contains(LAN_BRIDGE)));
+        config.qos.enabled = false;
+        assert!(tc(&config).is_empty());
+        assert!(all(&config, Path::new("/r")).tc.is_empty());
+    }
+
+    #[test]
+    fn a_network_behind_a_device_at_home_is_not_the_internet() {
+        let mut config = shared();
+        let route = |id, dest: &str, via: &str, enabled| Route {
+            id,
+            dest: dest.into(),
+            via: via.into(),
+            enabled,
+        };
+        config.routes = vec![
+            route(1, "10.20.0.0/16", "10.10.10.2", true),
+            route(2, "10.30.0.0/16", "10.10.10.2", false),
+            // Through the modem: that is its line's.
+            route(3, "10.40.0.0/16", "10.10.10.1", true),
+        ];
+        let text = joined(&config).join("\n");
+        assert!(text.contains("pref 3 flower dst_ip 10.20.0.0/16 classid bea:2"));
+        assert!(text.contains("pref 3 flower src_ip 10.20.0.0/16 action pass"));
+        assert!(!text.contains("10.30.") && !text.contains("10.40."));
+    }
+
+    #[test]
+    fn speeds_take_decimals_and_settings_from_before_still_load() {
+        let rates = |config: &Config| -> Vec<String> {
+            let words = tc(config).concat();
+            let after = words.iter().skip_while(|word| *word != "bandwidth");
+            after
+                .filter(|word| word.ends_with("kbit"))
+                .cloned()
+                .collect()
+        };
+        let mut config = shared();
+        config.qos.down_mbit = 0.5;
+        config.qos.up_mbit = 0.128;
+        assert_eq!(rates(&config), ["425kbit", "109kbit"]);
+        // As every Beacon until now has written them.
+        let old = r#"{"wan":{"iface":"eno1","mode":"shared","gateway":"10.10.10.1","ipv6":false},
+            "lan":{"ifaces":["enp1s0"],"address":"10.10.10.254"},"dhcp":{"start":"10.10.10.50","end":"10.10.10.240"},
+            "qos":{"enabled":true,"down_mbit":21,"up_mbit":3,"default_limit_mbit":0}}"#;
+        let old = crate::validate::check(serde_json::from_str(old).unwrap()).unwrap();
+        assert_eq!((old.qos.down_mbit, old.qos.up_mbit), (21.0, 3.0));
+        assert_eq!(rates(&old), ["17850kbit", "2550kbit"]);
+        // Whole numbers are written the way it can read them, too.
+        let text = serde_json::to_string(&old.qos).unwrap();
+        assert!(text.contains(r#""down_mbit":21,"up_mbit":3,"#), "{text}");
+        config.qos.up_mbit = 2.8;
+        assert!(serde_json::to_string(&config.qos)
+            .unwrap()
+            .contains(r#""up_mbit":2.8,"#));
     }
 
     #[test]
