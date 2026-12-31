@@ -34,13 +34,16 @@ or a check in `scripts/check-*.py`) for the behaviour it changes.
 
 ## Releases
 
-1. Raise the version in `Cargo.toml`, run `cargo update --workspace`, and
-   merge that.
-2. Run `sh scripts/release.sh` on that commit. The top of the script says
-   what it needs.
-3. Make a GitHub release tagged `v` and the version, with both files from
-   `dist/`. Every installed Beacon offers it within a day, unless it is
-   marked as a pre-release.
+1. Raise the version in `Cargo.toml`, run `cargo update --workspace`, write
+   what is new in `docs/releases/v<version>.md`, and merge that. The pull
+   request builds the release files once, without publishing them.
+2. Open [Release](https://github.com/maxmaster55/beacon/actions/workflows/release.yml)
+   under Actions and press **Run workflow**. It builds `main`, tags it, and
+   publishes the release with its files and notes. Every installed Beacon
+   offers it within a day.
+
+A release published by hand without its files gets them the same way, a few
+minutes later.
 
 ## Licence
 
